@@ -9,4 +9,5 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
+windows-sys.workspace = true
 ferrum-whpx = { path = "../ferrum-whpx" }
