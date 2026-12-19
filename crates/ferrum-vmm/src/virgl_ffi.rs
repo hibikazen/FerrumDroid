@@ -2,9 +2,18 @@ use std::ffi::{c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
+use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC, HDC};
+use windows_sys::Win32::Graphics::OpenGL::{
+    wglCreateContext, wglDeleteContext, wglMakeCurrent, ChoosePixelFormat, SetPixelFormat, HGLRC,
+    PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA,
+    PIXELFORMATDESCRIPTOR,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExA, LOAD_WITH_ALTERED_SEARCH_PATH,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExA, DestroyWindow, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::angle_egl::AngleEgl;
@@ -41,6 +50,22 @@ pub struct VirglRendererResourceCreateArgs {
     pub flags: u32,
 }
 
+#[repr(C)]
+pub struct VirglIovec {
+    pub iov_base: *mut c_void,
+    pub iov_len: usize,
+}
+
+#[repr(C)]
+pub struct VirglBox {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub w: u32,
+    pub h: u32,
+    pub d: u32,
+}
+
 type FnVirglRendererInit =
     unsafe extern "C" fn(cookie: *mut c_void, flags: i32, cbs: *mut VirglRendererCallbacks) -> i32;
 type FnVirglRendererCleanup = unsafe extern "C" fn(cookie: *mut c_void);
@@ -60,6 +85,32 @@ type FnVirglRendererCtxAttachResource = unsafe extern "C" fn(ctx_id: i32, res_ha
 type FnVirglRendererCtxDetachResource = unsafe extern "C" fn(ctx_id: i32, res_handle: i32);
 type FnVirglRendererSubmitCmd =
     unsafe extern "C" fn(buffer: *mut c_void, ctx_id: i32, ndw: i32) -> i32;
+type FnVirglRendererFillCaps =
+    unsafe extern "C" fn(set: u32, version: u32, caps: *mut c_void);
+type FnVirglRendererResourceAttachIov =
+    unsafe extern "C" fn(res_handle: i32, iov: *mut VirglIovec, num_iovs: i32) -> i32;
+type FnVirglRendererTransferWriteIov = unsafe extern "C" fn(
+    handle: u32,
+    ctx_id: u32,
+    level: i32,
+    stride: u32,
+    layer_stride: u32,
+    box_: *mut VirglBox,
+    offset: u64,
+    iovec: *mut VirglIovec,
+    iovec_cnt: u32,
+) -> i32;
+type FnVirglRendererTransferReadIov = unsafe extern "C" fn(
+    handle: u32,
+    ctx_id: u32,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+    box_: *mut VirglBox,
+    offset: u64,
+    iov: *mut VirglIovec,
+    iovec_cnt: i32,
+) -> i32;
 
 /// Dynamically loaded `libvirglrenderer-1.dll` 3D command-stream renderer.
 pub struct VirglRenderer {
@@ -75,7 +126,13 @@ pub struct VirglRenderer {
     ctx_attach_resource: FnVirglRendererCtxAttachResource,
     ctx_detach_resource: FnVirglRendererCtxDetachResource,
     submit_cmd: FnVirglRendererSubmitCmd,
+    fill_caps: FnVirglRendererFillCaps,
+    resource_attach_iov: FnVirglRendererResourceAttachIov,
+    transfer_write_iov: FnVirglRendererTransferWriteIov,
+    transfer_read_iov: FnVirglRendererTransferReadIov,
     initialized: bool,
+    cookie: *mut c_void,
+    _wgl_guard: Option<Box<dyn std::any::Any + Send>>,
 }
 
 unsafe impl Send for VirglRenderer {}
@@ -107,9 +164,134 @@ impl VirglRenderer {
                 ctx_attach_resource: load_sym(module, b"virgl_renderer_ctx_attach_resource\0")?,
                 ctx_detach_resource: load_sym(module, b"virgl_renderer_ctx_detach_resource\0")?,
                 submit_cmd: load_sym(module, b"virgl_renderer_submit_cmd\0")?,
+                fill_caps: load_sym(module, b"virgl_renderer_fill_caps\0")?,
+                resource_attach_iov: load_sym(module, b"virgl_renderer_resource_attach_iov\0")?,
+                transfer_write_iov: load_sym(module, b"virgl_renderer_transfer_write_iov\0")?,
+                transfer_read_iov: load_sym(module, b"virgl_renderer_transfer_read_iov\0")?,
                 initialized: false,
+                cookie: 1usize as *mut c_void,
+                _wgl_guard: None,
             })
         }
+    }
+
+    pub fn init_with_wgl(&mut self) -> i32 {
+        struct WglCtx {
+            hwnd: HWND,
+            hdc: HDC,
+            hglrc: HGLRC,
+        }
+        unsafe impl Send for WglCtx {}
+        impl Drop for WglCtx {
+            fn drop(&mut self) {
+                unsafe {
+                    wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+                    wglDeleteContext(self.hglrc);
+                    ReleaseDC(self.hwnd, self.hdc);
+                    DestroyWindow(self.hwnd);
+                }
+            }
+        }
+
+        unsafe fn create_wgl() -> Option<Box<WglCtx>> {
+            let class = b"STATIC\0";
+            let title = b"FerrumVirgl\0";
+            let hwnd = CreateWindowExA(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return None;
+            }
+            let hdc = GetDC(hwnd);
+            let mut pfd: PIXELFORMATDESCRIPTOR = std::mem::zeroed();
+            pfd.nSize = std::mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16;
+            pfd.nVersion = 1;
+            pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+            pfd.iPixelType = PFD_TYPE_RGBA;
+            pfd.cColorBits = 32;
+            pfd.cDepthBits = 24;
+            pfd.cStencilBits = 8;
+            let pf = ChoosePixelFormat(hdc, &pfd);
+            if pf == 0 || SetPixelFormat(hdc, pf, &pfd) == 0 {
+                ReleaseDC(hwnd, hdc);
+                DestroyWindow(hwnd);
+                return None;
+            }
+            let hglrc = wglCreateContext(hdc);
+            if hglrc.is_null() {
+                ReleaseDC(hwnd, hdc);
+                DestroyWindow(hwnd);
+                return None;
+            }
+            wglMakeCurrent(hdc, hglrc);
+            Some(Box::new(WglCtx { hwnd, hdc, hglrc }))
+        }
+
+        unsafe extern "C" fn write_fence(_cookie: *mut c_void, _fence: u32) {}
+        unsafe extern "C" fn create_gl_context(
+            _cookie: *mut c_void,
+            _scanout_idx: i32,
+            _param: *mut c_void,
+        ) -> *mut c_void {
+            match create_wgl() {
+                Some(ctx) => Box::into_raw(ctx) as *mut c_void,
+                None => std::ptr::null_mut(),
+            }
+        }
+        unsafe extern "C" fn destroy_gl_context(_cookie: *mut c_void, ctx: *mut c_void) {
+            if !ctx.is_null() {
+                let b = Box::from_raw(ctx as *mut WglCtx);
+                wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+                wglDeleteContext(b.hglrc);
+                ReleaseDC(b.hwnd, b.hdc);
+                DestroyWindow(b.hwnd);
+            }
+        }
+        unsafe extern "C" fn make_current(
+            _cookie: *mut c_void,
+            _scanout_idx: i32,
+            ctx: *mut c_void,
+        ) -> i32 {
+            if ctx.is_null() {
+                wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+                return 0;
+            }
+            let b = &*(ctx as *const WglCtx);
+            if wglMakeCurrent(b.hdc, b.hglrc) != 0 {
+                0
+            } else {
+                -1
+            }
+        }
+
+        let primary = unsafe { create_wgl() };
+        let mut cbs = VirglRendererCallbacks {
+            version: 1,
+            write_fence: Some(write_fence),
+            create_gl_context: Some(create_gl_context),
+            destroy_gl_context: Some(destroy_gl_context),
+            make_current: Some(make_current),
+            get_drm_fd: None,
+        };
+        let rc = unsafe { (self.init)(self.cookie, 0, &mut cbs) };
+        if rc == 0 {
+            self.initialized = true;
+            if let Some(p) = primary {
+                self._wgl_guard = Some(p);
+            }
+        }
+        rc
     }
 
     pub fn init_with_angle(&mut self, libs_dir: &Path) -> i32 {
@@ -208,6 +390,68 @@ impl VirglRenderer {
         (max_ver, max_size)
     }
 
+    pub fn fill_caps(&self, set: u32, version: u32, out: &mut [u8]) {
+        unsafe {
+            (self.fill_caps)(set, version, out.as_mut_ptr() as *mut c_void);
+        }
+    }
+
+    pub fn resource_attach_iov(&self, res_handle: i32, iovs: &mut [VirglIovec]) -> i32 {
+        unsafe { (self.resource_attach_iov)(res_handle, iovs.as_mut_ptr(), iovs.len() as i32) }
+    }
+
+    pub fn transfer_write_iov(
+        &self,
+        handle: u32,
+        ctx_id: u32,
+        level: i32,
+        stride: u32,
+        layer_stride: u32,
+        mut bx: VirglBox,
+        offset: u64,
+        iovs: &mut [VirglIovec],
+    ) -> i32 {
+        unsafe {
+            (self.transfer_write_iov)(
+                handle,
+                ctx_id,
+                level,
+                stride,
+                layer_stride,
+                &mut bx,
+                offset,
+                iovs.as_mut_ptr(),
+                iovs.len() as u32,
+            )
+        }
+    }
+
+    pub fn transfer_read_iov(
+        &self,
+        handle: u32,
+        ctx_id: u32,
+        level: u32,
+        stride: u32,
+        layer_stride: u32,
+        mut bx: VirglBox,
+        offset: u64,
+        iovs: &mut [VirglIovec],
+    ) -> i32 {
+        unsafe {
+            (self.transfer_read_iov)(
+                handle,
+                ctx_id,
+                level,
+                stride,
+                layer_stride,
+                &mut bx,
+                offset,
+                iovs.as_mut_ptr(),
+                iovs.len() as i32,
+            )
+        }
+    }
+
     pub fn poll(&self) {
         unsafe { (self.poll)() };
     }
@@ -217,8 +461,9 @@ impl Drop for VirglRenderer {
     fn drop(&mut self) {
         unsafe {
             if self.initialized {
-                (self.cleanup)(std::ptr::null_mut());
+                (self.cleanup)(self.cookie);
             }
+            self._wgl_guard = None;
             FreeLibrary(self.module);
         }
     }
@@ -240,9 +485,12 @@ mod tests {
         if !libs.join("libvirglrenderer-1.dll").exists() {
             return;
         }
-        let virgl = VirglRenderer::load_from_dir(libs)
+        let mut virgl = VirglRenderer::load_from_dir(libs)
             .expect("Failed to load libvirglrenderer-1.dll");
+        let rc = virgl.init_with_wgl();
         let (ver, size) = virgl.get_cap_set(1);
-        let _ = (ver, size);
+        eprintln!("virgl init_with_wgl rc={rc}, capset1=(ver={ver}, size={size})");
+        assert_eq!(rc, 0);
+        assert!(size > 0);
     }
 }

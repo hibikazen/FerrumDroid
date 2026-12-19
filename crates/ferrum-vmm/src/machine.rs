@@ -11,6 +11,7 @@ use crate::adb_bridge::AdbBridge;
 use crate::ioapic::{IoApic, IoApicState, IOAPIC_BASE, IOAPIC_SIZE};
 use crate::linux::{load_bzimage, setup_long_mode_tables};
 use crate::mmio::MmioBus;
+use crate::virgl_ffi::VirglRenderer;
 use crate::virtio::blk::VirtioBlk;
 use crate::virtio::gpu::{SharedFrame, VirtioGpu};
 use crate::virtio::input::{GuestTouchEvent, VirtioInput};
@@ -113,7 +114,14 @@ pub fn build_machine(
         })
     };
 
-    let gpu = VirtioGpu::new(cfg.width, cfg.height, frame_out);
+    let mut gpu = VirtioGpu::new(cfg.width, cfg.height, frame_out);
+    if let Some(libs_dir) = find_libs_dir() {
+        if let Ok(mut virgl) = VirglRenderer::load_from_dir(&libs_dir) {
+            if virgl.init_with_wgl() == 0 {
+                gpu.attach_virgl(virgl);
+            }
+        }
+    }
     let mut gpu_mmio = VirtioMmio::new(gpu);
     gpu_mmio.attach_ram_and_irq(ram_view, make_irq(5));
     mmio_bus.register(
@@ -171,6 +179,28 @@ pub fn build_machine(
         entry_rip,
         adb_bridge,
     })
+}
+
+fn find_libs_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join("libs");
+            if direct.join("libvirglrenderer-1.dll").exists() {
+                return Some(direct);
+            }
+            if let Some(root) = dir.parent().and_then(|p| p.parent()) {
+                let ws_libs = root.join("libs");
+                if ws_libs.join("libvirglrenderer-1.dll").exists() {
+                    return Some(ws_libs);
+                }
+            }
+        }
+    }
+    let rel = PathBuf::from("libs");
+    if rel.join("libvirglrenderer-1.dll").exists() {
+        return Some(rel);
+    }
+    None
 }
 
 #[cfg(test)]
