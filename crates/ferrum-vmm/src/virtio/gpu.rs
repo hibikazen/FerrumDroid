@@ -210,6 +210,7 @@ impl VirtioGpu {
             }
             VIRTIO_GPU_CMD_SET_SCANOUT if req_desc.len >= 48 => {
                 let res_id = read_u32(ram, req_addr + 44);
+                eprintln!("[virtio-gpu] SET_SCANOUT res_id={res_id}");
                 self.scanout_resource = res_id;
             }
             VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D if req_desc.len >= 56 => {
@@ -233,6 +234,8 @@ impl VirtioGpu {
                 let res_id = read_u32(ram, req_addr + 40);
                 if res_id == self.scanout_resource {
                     if let Some(res) = self.resources.get(&res_id) {
+                        let nz = res.pixels.iter().filter(|&&b| b != 0).count();
+                        eprintln!("[virtio-gpu] FLUSH 2D res_id={res_id} {}x{} nonzero_bytes={nz}", res.width, res.height);
                         self.publish_bgra_frame(res.width, res.height, &res.pixels);
                     } else if let Some(res3) = self.resources_3d.get(&res_id) {
                         if let Some(v) = &self.virgl {
@@ -244,7 +247,7 @@ impl VirtioGpu {
                                     iov_base: buf.as_mut_ptr() as *mut std::ffi::c_void,
                                     iov_len: buf.len(),
                                 }];
-                                v.transfer_read_iov(
+                                let rc = v.transfer_read_iov(
                                     res_id,
                                     0,
                                     0,
@@ -254,9 +257,13 @@ impl VirtioGpu {
                                     0,
                                     &mut iov,
                                 );
+                                let nz = buf.iter().filter(|&&b| b != 0).count();
+                                eprintln!("[virtio-gpu] FLUSH 3D res_id={res_id} {w}x{h} rc={rc} nonzero_bytes={nz}");
                                 self.publish_bgra_frame(w, h, &buf);
                             }
                         }
+                    } else {
+                        eprintln!("[virtio-gpu] FLUSH unknown res_id={res_id}");
                     }
                 }
             }
@@ -305,21 +312,22 @@ impl VirtioGpu {
                 }
             }
             VIRTIO_GPU_CMD_CTX_CREATE => {
-                let ctx_id = read_u32(ram, req_addr + 8); // hdr.ctx_id
+                let ctx_id = read_u32(ram, req_addr + 16); // hdr.ctx_id
+                eprintln!("[virtio-gpu] CTX_CREATE ctx_id={ctx_id}");
                 if let Some(v) = &self.virgl {
                     v.context_create(ctx_id, "ferrum-ctx");
                 }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
             VIRTIO_GPU_CMD_CTX_DESTROY => {
-                let ctx_id = read_u32(ram, req_addr + 8);
+                let ctx_id = read_u32(ram, req_addr + 16);
                 if let Some(v) = &self.virgl {
                     v.context_destroy(ctx_id);
                 }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
             VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE if req_desc.len >= 28 => {
-                let ctx_id = read_u32(ram, req_addr + 8) as i32;
+                let ctx_id = read_u32(ram, req_addr + 16) as i32;
                 let res_id = read_u32(ram, req_addr + 24) as i32;
                 if let Some(v) = &self.virgl {
                     v.ctx_attach_resource(ctx_id, res_id);
@@ -327,7 +335,7 @@ impl VirtioGpu {
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
             VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE if req_desc.len >= 28 => {
-                let ctx_id = read_u32(ram, req_addr + 8) as i32;
+                let ctx_id = read_u32(ram, req_addr + 16) as i32;
                 let res_id = read_u32(ram, req_addr + 24) as i32;
                 if let Some(v) = &self.virgl {
                     v.ctx_detach_resource(ctx_id, res_id);
@@ -346,6 +354,7 @@ impl VirtioGpu {
                 let last_level = read_u32(ram, req_addr + 56);
                 let nr_samples = read_u32(ram, req_addr + 60);
                 let flags = read_u32(ram, req_addr + 64);
+                eprintln!("[virtio-gpu] RESOURCE_CREATE_3D res_id={res_id} {width}x{height} fmt={format} bind={bind}");
                 if let Some(v) = &self.virgl {
                     v.resource_create(VirglRendererResourceCreateArgs {
                         handle: res_id,
@@ -372,7 +381,7 @@ impl VirtioGpu {
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
             VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D if req_desc.len >= 72 => {
-                let ctx_id = read_u32(ram, req_addr + 8);
+                let ctx_id = read_u32(ram, req_addr + 16);
                 let bx = VirglBox {
                     x: read_u32(ram, req_addr + 24),
                     y: read_u32(ram, req_addr + 28),
@@ -397,7 +406,7 @@ impl VirtioGpu {
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
             VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D if req_desc.len >= 72 => {
-                let ctx_id = read_u32(ram, req_addr + 8);
+                let ctx_id = read_u32(ram, req_addr + 16);
                 let bx = VirglBox {
                     x: read_u32(ram, req_addr + 24),
                     y: read_u32(ram, req_addr + 28),
@@ -422,7 +431,7 @@ impl VirtioGpu {
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
             VIRTIO_GPU_CMD_SUBMIT_3D if req_desc.len >= 32 => {
-                let ctx_id = read_u32(ram, req_addr + 8) as i32;
+                let ctx_id = read_u32(ram, req_addr + 16) as i32;
                 let size = read_u32(ram, req_addr + 24) as usize;
                 let cmd_off = req_addr + 32;
                 if let Some(v) = &self.virgl {
