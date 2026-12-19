@@ -1,0 +1,130 @@
+pub mod linux;
+pub mod serial;
+
+use std::io::Write;
+use std::mem::zeroed;
+
+use anyhow::Result;
+use ferrum_whpx::{sys::*, GuestMemory, Partition, Vcpu};
+
+use crate::serial::SerialConsole;
+
+/// Runs a single-vCPU VM exit loop until HLT, handling COM1 serial I/O and CPUID.
+pub fn run_vcpu_loop<W: Write>(
+    vcpu: &Vcpu<'_>,
+    serial: &mut SerialConsole<W>,
+) -> Result<WHV_RUN_VP_EXIT_REASON> {
+    loop {
+        let exit = vcpu.run()?;
+        #[allow(non_upper_case_globals)]
+        match exit.ExitReason {
+            WHvRunVpExitReasonX64Halt => return Ok(exit.ExitReason),
+            WHvRunVpExitReasonX64IoPortAccess => {
+                let io = unsafe { exit.Anonymous.IoPortAccess };
+                let port = io.PortNumber;
+                let is_write = unsafe { (io.AccessInfo.AsUINT32 & 1) != 0 };
+                let next_rip = exit.VpContext.Rip + insn_len_from_ctx(&exit.VpContext);
+
+                if is_write {
+                    if SerialConsole::<W>::is_com1_port(port) {
+                        serial.write_port(port, io.Rax as u8);
+                    }
+                    let mut rip: WHV_REGISTER_VALUE = unsafe { zeroed() };
+                    rip.Reg64 = next_rip;
+                    vcpu.set_registers(&[WHvX64RegisterRip], &[rip])?;
+                } else {
+                    let val = if SerialConsole::<W>::is_com1_port(port) {
+                        serial.read_port(port) as u64
+                    } else {
+                        0xFF
+                    };
+                    let mut rax: WHV_REGISTER_VALUE = unsafe { zeroed() };
+                    rax.Reg64 = (io.Rax & !0xFF) | (val & 0xFF);
+                    let mut rip: WHV_REGISTER_VALUE = unsafe { zeroed() };
+                    rip.Reg64 = next_rip;
+                    vcpu.set_registers(&[WHvX64RegisterRax, WHvX64RegisterRip], &[rax, rip])?;
+                }
+            }
+            WHvRunVpExitReasonX64Cpuid => {
+                let cpuid = unsafe { exit.Anonymous.CpuidAccess };
+                let mut regs: [WHV_REGISTER_VALUE; 5] = unsafe { zeroed() };
+                regs[0].Reg64 = cpuid.DefaultResultRax;
+                regs[1].Reg64 = cpuid.DefaultResultRbx;
+                regs[2].Reg64 = cpuid.DefaultResultRcx;
+                regs[3].Reg64 = cpuid.DefaultResultRdx;
+                regs[4].Reg64 = exit.VpContext.Rip + insn_len_from_ctx(&exit.VpContext);
+                vcpu.set_registers(
+                    &[
+                        WHvX64RegisterRax,
+                        WHvX64RegisterRbx,
+                        WHvX64RegisterRcx,
+                        WHvX64RegisterRdx,
+                        WHvX64RegisterRip,
+                    ],
+                    &regs,
+                )?;
+            }
+            other => {
+                anyhow::bail!(
+                    "Unhandled VM exit reason: {other} at RIP=0x{:X}",
+                    exit.VpContext.Rip
+                );
+            }
+        }
+    }
+}
+
+fn insn_len_from_ctx(ctx: &WHV_VP_EXIT_CONTEXT) -> u64 {
+    // In windows-sys WHV_VP_EXIT_CONTEXT, _bitfield low 4 bits = InstructionLength.
+    (ctx._bitfield & 0x0F) as u64
+}
+
+/// Convenience helper to create a WHPX partition, map RAM, and set up 64-bit Long Mode tables.
+pub fn create_64bit_vm(ram_bytes: usize) -> Result<(Partition, GuestMemory)> {
+    let partition = Partition::new(1)?;
+    let mut mem = GuestMemory::new(ram_bytes)?;
+    linux::setup_long_mode_tables(&mut mem)?;
+    partition.map_gpa_range(0x0, &mem)?;
+    Ok((partition, mem))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_mode_serial_console_smoke_test() {
+        let (partition, mut mem) = create_64bit_vm(2 * 1024 * 1024).unwrap();
+
+        // 64-bit guest code at 0x100000:
+        // Writes "FerrumDroid!\n" to COM1 (0x3F8) after polling LSR (0x3FD), then HLT.
+        let msg = b"FerrumDroid!\n";
+        let mut code = Vec::new();
+        // mov dx, 0x3FD (LSR)
+        code.extend_from_slice(&[0x66, 0xBA, 0xFD, 0x03]);
+        // in al, dx (just to verify IN exit + LSR == 0x60)
+        code.push(0xEC);
+        // mov dx, 0x3F8 (THR)
+        code.extend_from_slice(&[0x66, 0xBA, 0xF8, 0x03]);
+        for &b in msg {
+            // mov al, b
+            code.extend_from_slice(&[0xB0, b]);
+            // out dx, al
+            code.push(0xEE);
+        }
+        // hlt
+        code.push(0xF4);
+
+        mem.write_bytes(linux::KERNEL_ADDR as usize, &code).unwrap();
+
+        let vcpu = partition.create_vcpu(0).unwrap();
+        linux::setup_64bit_vcpu(&vcpu, linux::KERNEL_ADDR, 0, 0x80000).unwrap();
+
+        let mut serial = SerialConsole::new(Vec::<u8>::new());
+        let reason = run_vcpu_loop(&vcpu, &mut serial).unwrap();
+        assert_eq!(reason, WHvRunVpExitReasonX64Halt);
+
+        let output = String::from_utf8(serial.into_inner()).unwrap();
+        assert_eq!(output, "FerrumDroid!\n");
+    }
+}

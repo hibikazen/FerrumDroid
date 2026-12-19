@@ -3,6 +3,7 @@ use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
 
 use thiserror::Error;
+pub use windows_sys::Win32::System::Hypervisor as sys;
 use windows_sys::Win32::System::Hypervisor::*;
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
@@ -14,6 +15,12 @@ pub enum WhpxError {
     HResult { op: &'static str, hr: u32 },
     #[error("Failed to allocate guest memory ({size} bytes)")]
     MemoryAlloc { size: usize },
+    #[error("Guest memory access out of bounds: offset 0x{offset:X}, len {len}, total {total}")]
+    OutOfBounds {
+        offset: usize,
+        len: usize,
+        total: usize,
+    },
 }
 
 type Result<T> = std::result::Result<T, WhpxError>;
@@ -70,6 +77,27 @@ impl GuestMemory {
 
     pub fn size(&self) -> usize {
         self.size
+    }
+
+    pub fn write_bytes(&mut self, offset: usize, data: &[u8]) -> Result<()> {
+        let end = offset.checked_add(data.len()).ok_or(WhpxError::OutOfBounds {
+            offset,
+            len: data.len(),
+            total: self.size,
+        })?;
+        if end > self.size {
+            return Err(WhpxError::OutOfBounds {
+                offset,
+                len: data.len(),
+                total: self.size,
+            });
+        }
+        self.as_mut_slice()[offset..end].copy_from_slice(data);
+        Ok(())
+    }
+
+    pub fn write_u64(&mut self, offset: usize, value: u64) -> Result<()> {
+        self.write_bytes(offset, &value.to_le_bytes())
     }
 }
 
@@ -153,6 +181,10 @@ pub struct Vcpu<'a> {
     index: u32,
 }
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct AlignedReg(WHV_REGISTER_VALUE);
+
 impl<'a> Vcpu<'a> {
     pub fn set_registers(
         &self,
@@ -160,13 +192,14 @@ impl<'a> Vcpu<'a> {
         values: &[WHV_REGISTER_VALUE],
     ) -> Result<()> {
         assert_eq!(names.len(), values.len());
+        let aligned: Vec<AlignedReg> = values.iter().copied().map(AlignedReg).collect();
         let hr = unsafe {
             WHvSetVirtualProcessorRegisters(
                 self.partition.handle,
                 self.index,
                 names.as_ptr(),
                 names.len() as u32,
-                values.as_ptr(),
+                aligned.as_ptr() as *const WHV_REGISTER_VALUE,
             )
         };
         check_hr("WHvSetVirtualProcessorRegisters", hr)
@@ -178,16 +211,21 @@ impl<'a> Vcpu<'a> {
         values: &mut [WHV_REGISTER_VALUE],
     ) -> Result<()> {
         assert_eq!(names.len(), values.len());
+        let mut aligned = vec![AlignedReg(unsafe { zeroed() }); values.len()];
         let hr = unsafe {
             WHvGetVirtualProcessorRegisters(
                 self.partition.handle,
                 self.index,
                 names.as_ptr(),
                 names.len() as u32,
-                values.as_mut_ptr(),
+                aligned.as_mut_ptr() as *mut WHV_REGISTER_VALUE,
             )
         };
-        check_hr("WHvGetVirtualProcessorRegisters", hr)
+        check_hr("WHvGetVirtualProcessorRegisters", hr)?;
+        for (dst, src) in values.iter_mut().zip(aligned) {
+            *dst = src.0;
+        }
+        Ok(())
     }
 
     pub fn run(&self) -> Result<WHV_RUN_VP_EXIT_CONTEXT> {

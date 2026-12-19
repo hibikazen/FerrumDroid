@@ -13,7 +13,17 @@ name = "ferrum-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ferrum-vmm",
  "ferrum-whpx",
+]
+
+[[package]]
+name = "ferrum-vmm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ferrum-whpx",
+ "thiserror",
 ]
 
 [[package]]
