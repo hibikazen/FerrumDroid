@@ -1,5 +1,6 @@
 pub mod acpi;
 pub mod adb_bridge;
+pub mod gpu_3d;
 pub mod images;
 pub mod ioapic;
 pub mod linux;

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use ferrum_ui::{run_emulator_window, EmulatorConfig};
+use ferrum_vmm::gpu_3d::probe_3d_renderers;
 use ferrum_vmm::images::{ensure_sparse_disk, scan_image_dir};
 use ferrum_vmm::linux::{setup_64bit_vcpu, BOOT_PARAMS_ADDR};
 use ferrum_vmm::machine::{build_machine, MachineConfig};
@@ -160,6 +161,25 @@ fn run_doctor() -> Result<()> {
     let partition = ferrum_whpx::Partition::new(1)?;
     let _vcpu = partition.create_vcpu(0)?;
     println!("[OK] Successfully created WHPX partition and vCPU 0.");
+
+    let mut dirs = vec![PathBuf::from("libs"), PathBuf::from(r"C:\vcpkg\installed\x64-windows\bin")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            dirs.insert(0, d.to_path_buf());
+            dirs.insert(1, d.join("libs"));
+        }
+    }
+    let probe = probe_3d_renderers(&dirs);
+    println!(
+        "[{}] 3D ANGLE (libEGL.dll + libGLESv2.dll): {}",
+        if probe.has_angle() { "OK" } else { "MISSING" },
+        if probe.has_angle() { "ready" } else { "not found in libs/ or vcpkg" }
+    );
+    println!(
+        "[{}] 3D VirGL (libvirglrenderer-1.dll): {}",
+        if probe.has_virgl() { "OK" } else { "MISSING" },
+        if probe.has_virgl() { "ready" } else { "not found in libs/ or vcpkg" }
+    );
     Ok(())
 }
 
