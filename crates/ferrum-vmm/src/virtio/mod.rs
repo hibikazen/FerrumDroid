@@ -135,6 +135,7 @@ pub trait VirtioBackend {
     fn device_id(&self) -> u32;
     fn features(&self) -> u64;
     fn config_read(&self, offset: u64, data: &mut [u8]);
+    fn config_write(&mut self, _offset: u64, _data: &[u8]) {}
     fn num_queues(&self) -> usize;
     fn queue_notify(&mut self, queue_idx: usize, queues: &mut [VirtQueue], ram: &mut [u8]) -> bool;
 }
@@ -213,6 +214,7 @@ impl<B: VirtioBackend> VirtioMmio<B> {
                 .map_or(0, |q| u32::from(q.ready)),
             0x060 => self.interrupt_status,
             0x070 => self.status,
+            0x0B0 | 0x0B4 | 0x0B8 | 0x0BC => 0xFFFF_FFFF, // SHM not present
             0x0FC => self.config_generation,
             _ => 0,
         }
@@ -319,6 +321,10 @@ impl<B: VirtioBackend + Send> MmioDevice for VirtioMmio<B> {
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) {
+        if offset >= 0x100 {
+            self.backend.config_write(offset - 0x100, data);
+            return;
+        }
         if data.len() == 4 {
             let val = u32::from_le_bytes(data.try_into().unwrap());
             self.write_u32(offset, val);

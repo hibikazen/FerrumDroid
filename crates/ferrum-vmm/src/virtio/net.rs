@@ -96,13 +96,12 @@ impl VirtioBackend for VirtioNet {
     }
 
     fn config_read(&self, offset: u64, data: &mut [u8]) {
+        let mut cfg = [0u8; 8];
+        cfg[0..6].copy_from_slice(&self.mac);
+        cfg[6..8].copy_from_slice(&1u16.to_le_bytes()); // VIRTIO_NET_S_LINK_UP
         for (i, b) in data.iter_mut().enumerate() {
             let idx = offset as usize + i;
-            *b = if idx < self.mac.len() {
-                self.mac[idx]
-            } else {
-                0
-            };
+            *b = if idx < cfg.len() { cfg[idx] } else { 0 };
         }
     }
 

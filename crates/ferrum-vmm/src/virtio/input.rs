@@ -45,6 +45,8 @@ impl VirtioInputEvent {
 pub struct VirtioInput {
     pending: VecDeque<VirtioInputEvent>,
     external_queue: Option<Arc<Mutex<VecDeque<GuestTouchEvent>>>>,
+    cfg_select: u8,
+    cfg_subsel: u8,
 }
 
 impl VirtioInput {
@@ -56,6 +58,8 @@ impl VirtioInput {
         Self {
             pending: VecDeque::new(),
             external_queue: Some(queue),
+            cfg_select: 0,
+            cfg_subsel: 0,
         }
     }
 
@@ -132,8 +136,62 @@ impl VirtioBackend for VirtioInput {
         1u64 << 32
     }
 
-    fn config_read(&self, _offset: u64, data: &mut [u8]) {
-        data.fill(0);
+    fn config_read(&self, offset: u64, data: &mut [u8]) {
+        let mut cfg = [0u8; 136];
+        cfg[0] = self.cfg_select;
+        cfg[1] = self.cfg_subsel;
+        match (self.cfg_select, self.cfg_subsel) {
+            (0x01, 0x00) => {
+                // VIRTIO_INPUT_CFG_ID_NAME
+                let name = b"FerrumDroid Multitouch";
+                cfg[2] = name.len() as u8;
+                cfg[8..8 + name.len()].copy_from_slice(name);
+            }
+            (0x03, 0x00) => {
+                // VIRTIO_INPUT_CFG_ID_DEVIDS (bustype=6, vendor=0x1234, product=0x5678, version=1)
+                cfg[2] = 8;
+                cfg[8..10].copy_from_slice(&6u16.to_le_bytes());
+                cfg[10..12].copy_from_slice(&0x1234u16.to_le_bytes());
+                cfg[12..14].copy_from_slice(&0x5678u16.to_le_bytes());
+                cfg[14..16].copy_from_slice(&1u16.to_le_bytes());
+            }
+            (0x11, 0x01) => {
+                // EV_KEY bitmap (BTN_TOUCH = 0x14A)
+                cfg[2] = 64;
+                let byte_idx = (BTN_TOUCH as usize) / 8;
+                let bit = (BTN_TOUCH as usize) % 8;
+                cfg[8 + byte_idx] |= 1 << bit;
+            }
+            (0x11, 0x03) => {
+                // EV_ABS bitmap (ABS_MT_SLOT, POSITION_X, POSITION_Y, TRACKING_ID)
+                cfg[2] = 16;
+                for &code in &[ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID] {
+                    let byte_idx = (code as usize) / 8;
+                    let bit = (code as usize) % 8;
+                    cfg[8 + byte_idx] |= 1 << bit;
+                }
+            }
+            (0x12, _) => {
+                // VIRTIO_INPUT_CFG_ABS_INFO (min=0, max=32767)
+                cfg[2] = 20;
+                cfg[12..16].copy_from_slice(&32767i32.to_le_bytes());
+            }
+            _ => {}
+        }
+        for (i, b) in data.iter_mut().enumerate() {
+            let idx = offset as usize + i;
+            *b = if idx < cfg.len() { cfg[idx] } else { 0 };
+        }
+    }
+
+    fn config_write(&mut self, offset: u64, data: &[u8]) {
+        for (i, &b) in data.iter().enumerate() {
+            match offset as usize + i {
+                0 => self.cfg_select = b,
+                1 => self.cfg_subsel = b,
+                _ => {}
+            }
+        }
     }
 
     fn num_queues(&self) -> usize {
