@@ -5,9 +5,9 @@ use anyhow::{Context, Result};
 use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
 use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC, HDC};
 use windows_sys::Win32::Graphics::OpenGL::{
-    wglCreateContext, wglDeleteContext, wglGetCurrentContext, wglMakeCurrent, ChoosePixelFormat,
-    SetPixelFormat, HGLRC, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_SUPPORT_OPENGL,
-    PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR,
+    wglCreateContext, wglDeleteContext, wglGetCurrentContext, wglMakeCurrent, wglShareLists,
+    ChoosePixelFormat, SetPixelFormat, HGLRC, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW,
+    PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExA, LOAD_WITH_ALTERED_SEARCH_PATH,
@@ -134,6 +134,7 @@ pub struct VirglRenderer {
     cookie: *mut c_void,
     wgl_hdc: HDC,
     wgl_hglrc: HGLRC,
+    _cbs_guard: Option<Box<VirglRendererCallbacks>>,
     _wgl_guard: Option<Box<dyn std::any::Any + Send>>,
 }
 
@@ -174,6 +175,7 @@ impl VirglRenderer {
                 cookie: 1usize as *mut c_void,
                 wgl_hdc: std::ptr::null_mut(),
                 wgl_hglrc: std::ptr::null_mut(),
+                _cbs_guard: None,
                 _wgl_guard: None,
             })
         }
@@ -184,6 +186,7 @@ impl VirglRenderer {
             hwnd: HWND,
             hdc: HDC,
             hglrc: HGLRC,
+            owns_window: bool,
         }
         unsafe impl Send for WglCtx {}
         impl Drop for WglCtx {
@@ -191,8 +194,10 @@ impl VirglRenderer {
                 unsafe {
                     wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
                     wglDeleteContext(self.hglrc);
-                    ReleaseDC(self.hwnd, self.hdc);
-                    DestroyWindow(self.hwnd);
+                    if self.owns_window {
+                        ReleaseDC(self.hwnd, self.hdc);
+                        DestroyWindow(self.hwnd);
+                    }
                 }
             }
         }
@@ -239,15 +244,33 @@ impl VirglRenderer {
                 return None;
             }
             wglMakeCurrent(hdc, hglrc);
-            Some(Box::new(WglCtx { hwnd, hdc, hglrc }))
+            Some(Box::new(WglCtx { hwnd, hdc, hglrc, owns_window: true }))
+        }
+
+        struct CookieState {
+            primary_hdc: HDC,
+            primary_hglrc: HGLRC,
         }
 
         unsafe extern "C" fn write_fence(_cookie: *mut c_void, _fence: u32) {}
         unsafe extern "C" fn create_gl_context(
-            _cookie: *mut c_void,
+            cookie: *mut c_void,
             _scanout_idx: i32,
             _param: *mut c_void,
         ) -> *mut c_void {
+            let st = &*(cookie as *const CookieState);
+            if !st.primary_hdc.is_null() && !st.primary_hglrc.is_null() {
+                let hglrc = wglCreateContext(st.primary_hdc);
+                if !hglrc.is_null() {
+                    wglShareLists(st.primary_hglrc, hglrc);
+                    return Box::into_raw(Box::new(WglCtx {
+                        hwnd: std::ptr::null_mut(),
+                        hdc: st.primary_hdc,
+                        hglrc,
+                        owns_window: false,
+                    })) as *mut c_void;
+                }
+            }
             match create_wgl() {
                 Some(ctx) => Box::into_raw(ctx) as *mut c_void,
                 None => std::ptr::null_mut(),
@@ -255,11 +278,7 @@ impl VirglRenderer {
         }
         unsafe extern "C" fn destroy_gl_context(_cookie: *mut c_void, ctx: *mut c_void) {
             if !ctx.is_null() {
-                let b = Box::from_raw(ctx as *mut WglCtx);
-                wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
-                wglDeleteContext(b.hglrc);
-                ReleaseDC(b.hwnd, b.hdc);
-                DestroyWindow(b.hwnd);
+                drop(Box::from_raw(ctx as *mut WglCtx));
             }
         }
         unsafe extern "C" fn make_current(
@@ -280,17 +299,27 @@ impl VirglRenderer {
         }
 
         let primary = unsafe { create_wgl() };
-        let mut cbs = VirglRendererCallbacks {
+        let (phdc, phglrc) = match &primary {
+            Some(p) => (p.hdc, p.hglrc),
+            None => (std::ptr::null_mut(), std::ptr::null_mut()),
+        };
+        let cookie_box = Box::into_raw(Box::new(CookieState {
+            primary_hdc: phdc,
+            primary_hglrc: phglrc,
+        }));
+        self.cookie = cookie_box as *mut c_void;
+        let mut cbs = Box::new(VirglRendererCallbacks {
             version: 1,
             write_fence: Some(write_fence),
             create_gl_context: Some(create_gl_context),
             destroy_gl_context: Some(destroy_gl_context),
             make_current: Some(make_current),
             get_drm_fd: None,
-        };
-        let rc = unsafe { (self.init)(self.cookie, 0, &mut cbs) };
+        });
+        let rc = unsafe { (self.init)(self.cookie, 0, &mut *cbs) };
         if rc == 0 {
             self.initialized = true;
+            self._cbs_guard = Some(cbs);
             if let Some(p) = primary {
                 self.wgl_hdc = p.hdc;
                 self.wgl_hglrc = p.hglrc;
@@ -509,9 +538,13 @@ mod tests {
         let mut virgl = VirglRenderer::load_from_dir(libs)
             .expect("Failed to load libvirglrenderer-1.dll");
         let rc = virgl.init_with_wgl();
+        virgl.ensure_current();
         let (ver, size) = virgl.get_cap_set(1);
-        eprintln!("virgl init_with_wgl rc={rc}, capset1=(ver={ver}, size={size})");
+        eprintln!("calling context_create...");
+        let ctx_rc = virgl.context_create(1, "test-ctx");
+        eprintln!("virgl init_with_wgl rc={rc}, capset1=(ver={ver}, size={size}), ctx_rc={ctx_rc}");
         assert_eq!(rc, 0);
         assert!(size > 0);
+        assert_eq!(ctx_rc, 0);
     }
 }
