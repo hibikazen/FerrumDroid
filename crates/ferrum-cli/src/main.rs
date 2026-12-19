@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use ferrum_ui::{run_emulator_window, EmulatorConfig};
+use ferrum_vmm::images::{ensure_sparse_disk, scan_image_dir};
 use ferrum_vmm::linux::{setup_64bit_vcpu, BOOT_PARAMS_ADDR};
 use ferrum_vmm::machine::{build_machine, MachineConfig};
 use ferrum_vmm::serial::SerialConsole;
@@ -15,6 +16,7 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         None | Some("ui") => run_ui(),
         Some("doctor") => run_doctor(),
+        Some("images") => run_images(),
         Some("run") => run_vm(&args[1..]),
         Some(cmd) => {
             eprintln!("Unknown command: {cmd}");
@@ -28,15 +30,81 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  ferrumdroid [ui]");
     eprintln!("  ferrumdroid doctor");
+    eprintln!("  ferrumdroid images");
     eprintln!(
         "  ferrumdroid run --kernel <bzImage> [--initrd <path>] [--disk <path.img>] [--cmdline <str>] [--ram-mb <MB>] [--gui]"
     );
 }
 
+fn default_images_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("images")))
+        .filter(|d| d.exists())
+        .unwrap_or_else(|| PathBuf::from("images"))
+}
+
+fn run_images() -> Result<()> {
+    let dir = default_images_dir();
+    let userdata = dir.join("userdata.img");
+    ensure_sparse_disk(&userdata, 4096)?;
+    let inv = scan_image_dir(&dir);
+    println!("Image directory: {:?}", inv.dir);
+    println!("  bzImage:      {:?}", inv.kernel);
+    println!("  initrd.img:   {:?}", inv.initrd);
+    println!("  system.img:   {:?}", inv.system_disk);
+    println!("  userdata.img: {:?}", inv.userdata_disk);
+    Ok(())
+}
+
 fn run_ui() -> Result<()> {
+    let inv = scan_image_dir(&default_images_dir());
+    if let Some(kernel) = inv.kernel {
+        return launch_gui_vm(MachineConfig {
+            ram_mb: 2048,
+            width: 1280,
+            height: 720,
+            kernel,
+            initrd: inv.initrd,
+            disk: inv.system_disk.or(inv.userdata_disk),
+            cmdline: String::from("console=ttyS0 earlyprintk=serial androidboot.hardware=ferrumdroid"),
+        });
+    }
     let whpx_ready = ferrum_whpx::is_hypervisor_present().unwrap_or(false);
     run_emulator_window(EmulatorConfig {
         whpx_ready,
+        ..EmulatorConfig::default()
+    })
+}
+
+fn launch_gui_vm(cfg: MachineConfig) -> Result<()> {
+    let frame_out: Arc<Mutex<Option<SharedFrame>>> = Arc::new(Mutex::new(None));
+    let touch_out = Arc::new(Mutex::new(VecDeque::new()));
+    let mut machine = build_machine(&cfg, frame_out.clone(), Some(touch_out.clone()))?;
+
+    std::thread::spawn(move || {
+        let vcpu = match machine.partition.create_vcpu(0) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("Failed to create vCPU: {e}");
+                return;
+            }
+        };
+        if let Err(e) = setup_64bit_vcpu(&vcpu, machine.entry_rip, BOOT_PARAMS_ADDR, 0x80000) {
+            eprintln!("Failed to setup 64-bit vCPU: {e}");
+            return;
+        }
+        let mut serial = SerialConsole::new(std::io::stdout());
+        if let Err(e) = run_vcpu_loop_with_mmio(&vcpu, &mut serial, &mut machine.mmio_bus) {
+            eprintln!("\nVM loop exited with error: {e}");
+        }
+        drop(machine.mem);
+    });
+
+    run_emulator_window(EmulatorConfig {
+        whpx_ready: true,
+        frame_in: Some(frame_out),
+        touch_out: Some(touch_out),
         ..EmulatorConfig::default()
     })
 }

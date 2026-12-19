@@ -1,8 +1,10 @@
 pub mod acpi;
+pub mod images;
 pub mod linux;
 pub mod machine;
 pub mod mmio;
 pub mod mmio_decode;
+pub mod net_stack;
 pub mod pit_rtc;
 pub mod serial;
 pub mod virtio;

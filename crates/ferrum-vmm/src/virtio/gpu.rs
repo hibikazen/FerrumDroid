@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use super::{VirtQueue, VirtioBackend, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 
 pub const VIRTIO_GPU_ID: u32 = 16;
+pub const VIRTIO_GPU_F_VIRGL: u64 = 1 << 0;
 
 pub const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
 pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
@@ -12,9 +13,18 @@ pub const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
 pub const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
 pub const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 pub const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+pub const VIRTIO_GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108;
+pub const VIRTIO_GPU_CMD_GET_CAPSET: u32 = 0x0109;
+pub const VIRTIO_GPU_CMD_CTX_CREATE: u32 = 0x0200;
+pub const VIRTIO_GPU_CMD_CTX_DESTROY: u32 = 0x0201;
+pub const VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
+pub const VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE: u32 = 0x0203;
+pub const VIRTIO_GPU_CMD_SUBMIT_3D: u32 = 0x0207;
 
 pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+pub const VIRTIO_GPU_RESP_OK_CAPSET_INFO: u32 = 0x1102;
+pub const VIRTIO_GPU_RESP_OK_CAPSET: u32 = 0x1103;
 pub const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
 
 #[derive(Debug, Clone)]
@@ -178,6 +188,43 @@ impl VirtioGpu {
                     }
                 }
             }
+            VIRTIO_GPU_CMD_GET_CAPSET_INFO => {
+                resp_type = VIRTIO_GPU_RESP_OK_CAPSET_INFO;
+                if let Some(rd) = resp_desc {
+                    if (rd.flags & VRING_DESC_F_WRITE) != 0
+                        && rd.len >= 40
+                        && (rd.addr as usize) + 40 <= ram.len()
+                    {
+                        let r = rd.addr as usize;
+                        ram[r..r + 40].fill(0);
+                        ram[r + 24..r + 28].copy_from_slice(&1u32.to_le_bytes()); // capset_id = VIRGL
+                        ram[r + 28..r + 32].copy_from_slice(&1u32.to_le_bytes()); // capset_max_version
+                        ram[r + 32..r + 36].copy_from_slice(&512u32.to_le_bytes()); // capset_max_size
+                        resp_len = 40;
+                    }
+                }
+            }
+            VIRTIO_GPU_CMD_GET_CAPSET => {
+                resp_type = VIRTIO_GPU_RESP_OK_CAPSET;
+                if let Some(rd) = resp_desc {
+                    if (rd.flags & VRING_DESC_F_WRITE) != 0
+                        && rd.len >= 32
+                        && (rd.addr as usize) + 32 <= ram.len()
+                    {
+                        let r = rd.addr as usize;
+                        ram[r..r + 32].fill(0);
+                        resp_len = 32;
+                    }
+                }
+            }
+            VIRTIO_GPU_CMD_CTX_CREATE
+            | VIRTIO_GPU_CMD_CTX_DESTROY
+            | VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE
+            | VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE
+            | VIRTIO_GPU_CMD_SUBMIT_3D => {
+                // VirGL 3D context lifecycle acknowledged; command stream forwarding hooks here.
+                resp_type = VIRTIO_GPU_RESP_OK_NODATA;
+            }
             _ => {
                 resp_type = VIRTIO_GPU_RESP_ERR_UNSPEC;
             }
@@ -207,13 +254,14 @@ impl VirtioBackend for VirtioGpu {
     }
 
     fn features(&self) -> u64 {
-        1u64 << 32
+        (1u64 << 32) | VIRTIO_GPU_F_VIRGL
     }
 
     fn config_read(&self, offset: u64, data: &mut [u8]) {
-        // virtio_gpu_config: events_read(4), events_clear(4), num_scanouts(4)=1, num_capsets(4)=0
+        // virtio_gpu_config: events_read(4), events_clear(4), num_scanouts(4)=1, num_capsets(4)=1
         let mut cfg = [0u8; 16];
         cfg[8..12].copy_from_slice(&1u32.to_le_bytes());
+        cfg[12..16].copy_from_slice(&1u32.to_le_bytes());
         for (i, b) in data.iter_mut().enumerate() {
             let idx = offset as usize + i;
             *b = if idx < cfg.len() { cfg[idx] } else { 0 };

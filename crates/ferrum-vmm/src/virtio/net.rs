@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use super::{VirtQueue, VirtioBackend, VRING_DESC_F_WRITE};
+use crate::net_stack::UserNetStack;
 
 pub const VIRTIO_NET_ID: u32 = 1;
 pub const VIRTIO_NET_F_MAC: u64 = 1 << 5;
@@ -11,6 +12,7 @@ pub struct VirtioNet {
     mac: [u8; 6],
     rx_packets: VecDeque<Vec<u8>>,
     tx_packets: VecDeque<Vec<u8>>,
+    net_stack: UserNetStack,
 }
 
 impl Default for VirtioNet {
@@ -25,6 +27,7 @@ impl VirtioNet {
             mac,
             rx_packets: VecDeque::new(),
             tx_packets: VecDeque::new(),
+            net_stack: UserNetStack::default(),
         }
     }
 
@@ -43,8 +46,11 @@ impl VirtioNet {
                 let addr = desc.addr as usize;
                 let len = desc.len as usize;
                 if addr.saturating_add(len) <= ram.len() && len > VIRTIO_NET_HDR_LEN {
-                    self.tx_packets
-                        .push_back(ram[addr + VIRTIO_NET_HDR_LEN..addr + len].to_vec());
+                    let frame = ram[addr + VIRTIO_NET_HDR_LEN..addr + len].to_vec();
+                    if let Some(reply) = self.net_stack.handle_tx_frame(&frame) {
+                        self.rx_packets.push_back(reply);
+                    }
+                    self.tx_packets.push_back(frame);
                 }
             }
             queue.push_used(ram, head, 0);
