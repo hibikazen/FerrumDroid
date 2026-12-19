@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::{VirtQueue, VirtioBackend, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+use crate::virgl_ffi::VirglRenderer;
 
 pub const VIRTIO_GPU_ID: u32 = 16;
 pub const VIRTIO_GPU_F_VIRGL: u64 = 1 << 0;
@@ -41,13 +42,14 @@ struct Resource2d {
     backing: Vec<(u64, u32)>,
 }
 
-/// VirtIO-GPU 2D device that renders guest scanouts into a shared `SharedFrame`.
+/// VirtIO-GPU 2D/3D device that renders guest scanouts into a shared `SharedFrame`.
 pub struct VirtioGpu {
     width: u32,
     height: u32,
     resources: HashMap<u32, Resource2d>,
     scanout_resource: u32,
     frame_out: Arc<Mutex<Option<SharedFrame>>>,
+    virgl: Option<VirglRenderer>,
 }
 
 impl VirtioGpu {
@@ -58,7 +60,12 @@ impl VirtioGpu {
             resources: HashMap::new(),
             scanout_resource: 0,
             frame_out,
+            virgl: None,
         }
+    }
+
+    pub fn attach_virgl(&mut self, virgl: VirglRenderer) {
+        self.virgl = Some(virgl);
     }
 
     pub fn process_control_queue(&mut self, queue: &mut VirtQueue, ram: &mut [u8]) -> usize {
@@ -217,12 +224,45 @@ impl VirtioGpu {
                     }
                 }
             }
-            VIRTIO_GPU_CMD_CTX_CREATE
-            | VIRTIO_GPU_CMD_CTX_DESTROY
-            | VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE
-            | VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE
-            | VIRTIO_GPU_CMD_SUBMIT_3D => {
-                // VirGL 3D context lifecycle acknowledged; command stream forwarding hooks here.
+            VIRTIO_GPU_CMD_CTX_CREATE => {
+                let ctx_id = read_u32(ram, req_addr + 8); // hdr.ctx_id
+                if let Some(v) = &self.virgl {
+                    v.context_create(ctx_id, "ferrum-ctx");
+                }
+                resp_type = VIRTIO_GPU_RESP_OK_NODATA;
+            }
+            VIRTIO_GPU_CMD_CTX_DESTROY => {
+                let ctx_id = read_u32(ram, req_addr + 8);
+                if let Some(v) = &self.virgl {
+                    v.context_destroy(ctx_id);
+                }
+                resp_type = VIRTIO_GPU_RESP_OK_NODATA;
+            }
+            VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE if req_desc.len >= 28 => {
+                let ctx_id = read_u32(ram, req_addr + 8) as i32;
+                let res_id = read_u32(ram, req_addr + 24) as i32;
+                if let Some(v) = &self.virgl {
+                    v.ctx_attach_resource(ctx_id, res_id);
+                }
+                resp_type = VIRTIO_GPU_RESP_OK_NODATA;
+            }
+            VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE if req_desc.len >= 28 => {
+                let ctx_id = read_u32(ram, req_addr + 8) as i32;
+                let res_id = read_u32(ram, req_addr + 24) as i32;
+                if let Some(v) = &self.virgl {
+                    v.ctx_detach_resource(ctx_id, res_id);
+                }
+                resp_type = VIRTIO_GPU_RESP_OK_NODATA;
+            }
+            VIRTIO_GPU_CMD_SUBMIT_3D if req_desc.len >= 28 => {
+                let ctx_id = read_u32(ram, req_addr + 8) as i32;
+                let size = read_u32(ram, req_addr + 24) as usize;
+                let cmd_off = req_addr + 28;
+                if let Some(v) = &self.virgl {
+                    if cmd_off.saturating_add(size) <= req_addr + (req_desc.len as usize) {
+                        v.submit_cmd(ctx_id, &mut ram[cmd_off..cmd_off + size]);
+                    }
+                }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
             _ => {

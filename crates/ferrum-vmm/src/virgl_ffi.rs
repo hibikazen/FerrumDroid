@@ -24,19 +24,56 @@ pub struct VirglRendererCallbacks {
     pub get_drm_fd: Option<unsafe extern "C" fn(cookie: *mut c_void) -> i32>,
 }
 
+#[repr(C)]
+pub struct VirglRendererResourceCreateArgs {
+    pub handle: u32,
+    pub target: u32,
+    pub format: u32,
+    pub bind: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_size: u32,
+    pub last_level: u32,
+    pub nr_samples: u32,
+    pub flags: u32,
+}
+
 type FnVirglRendererInit =
     unsafe extern "C" fn(cookie: *mut c_void, flags: i32, cbs: *mut VirglRendererCallbacks) -> i32;
 type FnVirglRendererCleanup = unsafe extern "C" fn(cookie: *mut c_void);
 type FnVirglRendererPoll = unsafe extern "C" fn();
 type FnVirglRendererGetCapSet =
     unsafe extern "C" fn(capset_id: u32, max_ver: *mut u32, max_size: *mut u32);
+type FnVirglRendererContextCreate =
+    unsafe extern "C" fn(handle: u32, nlen: u32, name: *const i8) -> i32;
+type FnVirglRendererContextDestroy = unsafe extern "C" fn(handle: u32);
+type FnVirglRendererResourceCreate = unsafe extern "C" fn(
+    args: *mut VirglRendererResourceCreateArgs,
+    iov: *mut c_void,
+    num_iovs: u32,
+) -> i32;
+type FnVirglRendererResourceUnref = unsafe extern "C" fn(res_handle: u32);
+type FnVirglRendererCtxAttachResource = unsafe extern "C" fn(ctx_id: i32, res_handle: i32);
+type FnVirglRendererCtxDetachResource = unsafe extern "C" fn(ctx_id: i32, res_handle: i32);
+type FnVirglRendererSubmitCmd =
+    unsafe extern "C" fn(buffer: *mut c_void, ctx_id: i32, ndw: i32) -> i32;
 
 /// Dynamically loaded `libvirglrenderer-1.dll` 3D command-stream renderer.
 pub struct VirglRenderer {
     module: *mut c_void,
+    init: FnVirglRendererInit,
     cleanup: FnVirglRendererCleanup,
     poll: FnVirglRendererPoll,
     get_cap_set: FnVirglRendererGetCapSet,
+    context_create: FnVirglRendererContextCreate,
+    context_destroy: FnVirglRendererContextDestroy,
+    resource_create: FnVirglRendererResourceCreate,
+    resource_unref: FnVirglRendererResourceUnref,
+    ctx_attach_resource: FnVirglRendererCtxAttachResource,
+    ctx_detach_resource: FnVirglRendererCtxDetachResource,
+    submit_cmd: FnVirglRendererSubmitCmd,
+    initialized: bool,
 }
 
 unsafe impl Send for VirglRenderer {}
@@ -55,23 +92,60 @@ impl VirglRenderer {
         anyhow::ensure!(!module.is_null(), "Failed to load {:?}", dll_path);
 
         unsafe {
-            let init: FnVirglRendererInit = load_sym(module, b"virgl_renderer_init\0")?;
-            let cleanup: FnVirglRendererCleanup = load_sym(module, b"virgl_renderer_cleanup\0")?;
-            let poll: FnVirglRendererPoll = load_sym(module, b"virgl_renderer_poll\0")?;
-            let get_cap_set: FnVirglRendererGetCapSet =
-                load_sym(module, b"virgl_renderer_get_cap_set\0")?;
-
-            // Check symbol resolution; note virgl_renderer_init requires an active GL/EGL context
-            // when VIRGL_RENDERER_USE_EGL is set, so we expose init_with_flags separately.
-            let _ = init;
-
             Ok(Self {
                 module,
-                cleanup,
-                poll,
-                get_cap_set,
+                init: load_sym(module, b"virgl_renderer_init\0")?,
+                cleanup: load_sym(module, b"virgl_renderer_cleanup\0")?,
+                poll: load_sym(module, b"virgl_renderer_poll\0")?,
+                get_cap_set: load_sym(module, b"virgl_renderer_get_cap_set\0")?,
+                context_create: load_sym(module, b"virgl_renderer_context_create\0")?,
+                context_destroy: load_sym(module, b"virgl_renderer_context_destroy\0")?,
+                resource_create: load_sym(module, b"virgl_renderer_resource_create\0")?,
+                resource_unref: load_sym(module, b"virgl_renderer_resource_unref\0")?,
+                ctx_attach_resource: load_sym(module, b"virgl_renderer_ctx_attach_resource\0")?,
+                ctx_detach_resource: load_sym(module, b"virgl_renderer_ctx_detach_resource\0")?,
+                submit_cmd: load_sym(module, b"virgl_renderer_submit_cmd\0")?,
+                initialized: false,
             })
         }
+    }
+
+    pub fn init(&mut self, flags: i32, cbs: &mut VirglRendererCallbacks) -> i32 {
+        let rc = unsafe { (self.init)(std::ptr::null_mut(), flags, cbs) };
+        if rc == 0 {
+            self.initialized = true;
+        }
+        rc
+    }
+
+    pub fn context_create(&self, ctx_id: u32, name: &str) -> i32 {
+        let c_name = CString::new(name).unwrap_or_default();
+        unsafe { (self.context_create)(ctx_id, name.len() as u32, c_name.as_ptr()) }
+    }
+
+    pub fn context_destroy(&self, ctx_id: u32) {
+        unsafe { (self.context_destroy)(ctx_id) };
+    }
+
+    pub fn resource_create(&self, mut args: VirglRendererResourceCreateArgs) -> i32 {
+        unsafe { (self.resource_create)(&mut args, std::ptr::null_mut(), 0) }
+    }
+
+    pub fn resource_unref(&self, res_id: u32) {
+        unsafe { (self.resource_unref)(res_id) };
+    }
+
+    pub fn ctx_attach_resource(&self, ctx_id: i32, res_id: i32) {
+        unsafe { (self.ctx_attach_resource)(ctx_id, res_id) };
+    }
+
+    pub fn ctx_detach_resource(&self, ctx_id: i32, res_id: i32) {
+        unsafe { (self.ctx_detach_resource)(ctx_id, res_id) };
+    }
+
+    pub fn submit_cmd(&self, ctx_id: i32, cmd_bytes: &mut [u8]) -> i32 {
+        let ndw = (cmd_bytes.len() / 4) as i32;
+        unsafe { (self.submit_cmd)(cmd_bytes.as_mut_ptr() as *mut c_void, ctx_id, ndw) }
     }
 
     pub fn get_cap_set(&self, capset_id: u32) -> (u32, u32) {
@@ -91,7 +165,9 @@ impl VirglRenderer {
 impl Drop for VirglRenderer {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.cleanup;
+            if self.initialized {
+                (self.cleanup)(std::ptr::null_mut());
+            }
             FreeLibrary(self.module);
         }
     }
