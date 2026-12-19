@@ -1,0 +1,11 @@
+[package]
+name = "ferrum-whpx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+windows-sys.workspace = true
