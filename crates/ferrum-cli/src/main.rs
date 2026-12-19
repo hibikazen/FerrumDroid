@@ -1,10 +1,14 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use ferrum_ui::{run_emulator_window, EmulatorConfig};
-use ferrum_vmm::linux::{load_bzimage, setup_64bit_vcpu, BOOT_PARAMS_ADDR};
+use ferrum_vmm::linux::{setup_64bit_vcpu, BOOT_PARAMS_ADDR};
+use ferrum_vmm::machine::{build_machine, MachineConfig};
 use ferrum_vmm::serial::SerialConsole;
-use ferrum_vmm::{create_64bit_vm_with_apic, run_vcpu_loop};
+use ferrum_vmm::virtio::gpu::SharedFrame;
+use ferrum_vmm::run_vcpu_loop_with_mmio;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -25,7 +29,7 @@ fn print_usage() {
     eprintln!("  ferrumdroid [ui]");
     eprintln!("  ferrumdroid doctor");
     eprintln!(
-        "  ferrumdroid run --kernel <bzImage> [--initrd <path>] [--cmdline <str>] [--ram-mb <MB>]"
+        "  ferrumdroid run --kernel <bzImage> [--initrd <path>] [--disk <path.img>] [--cmdline <str>] [--ram-mb <MB>] [--gui]"
     );
 }
 
@@ -62,8 +66,10 @@ fn run_doctor() -> Result<()> {
 fn run_vm(args: &[String]) -> Result<()> {
     let mut kernel: Option<PathBuf> = None;
     let mut initrd: Option<PathBuf> = None;
+    let mut disk: Option<PathBuf> = None;
     let mut cmdline = String::from("console=ttyS0 earlyprintk=serial");
     let mut ram_mb: usize = 512;
+    let mut gui = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -76,6 +82,10 @@ fn run_vm(args: &[String]) -> Result<()> {
                 initrd = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--disk" if i + 1 < args.len() => {
+                disk = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--cmdline" if i + 1 < args.len() => {
                 cmdline = args[i + 1].clone();
                 i += 2;
@@ -86,6 +96,10 @@ fn run_vm(args: &[String]) -> Result<()> {
                     .with_context(|| format!("Invalid --ram-mb value: {}", args[i + 1]))?;
                 i += 2;
             }
+            "--gui" => {
+                gui = true;
+                i += 1;
+            }
             other => {
                 eprintln!("Unknown or incomplete argument: {other}");
                 print_usage();
@@ -95,22 +109,58 @@ fn run_vm(args: &[String]) -> Result<()> {
     }
 
     let kernel_path = kernel.context("Missing required --kernel <bzImage>")?;
-    let bzimage =
-        std::fs::read(&kernel_path).with_context(|| format!("Failed to read {:?}", kernel_path))?;
-    let initrd_bytes = match initrd {
-        Some(p) => Some(std::fs::read(&p).with_context(|| format!("Failed to read {:?}", p))?),
-        None => None,
+    let cfg = MachineConfig {
+        ram_mb,
+        width: 1280,
+        height: 720,
+        kernel: kernel_path.clone(),
+        initrd,
+        disk,
+        cmdline,
     };
 
-    let (partition, mut mem) = create_64bit_vm_with_apic(ram_mb * 1024 * 1024, true)?;
-    let entry = load_bzimage(&mut mem, &bzimage, initrd_bytes.as_deref(), &cmdline)?;
+    let frame_out: Arc<Mutex<Option<SharedFrame>>> = Arc::new(Mutex::new(None));
+    let mut machine = build_machine(&cfg, frame_out.clone())?;
 
-    let vcpu = partition.create_vcpu(0)?;
-    setup_64bit_vcpu(&vcpu, entry, BOOT_PARAMS_ADDR, 0x80000)?;
+    println!(
+        "Booting kernel {:?} ({} MiB RAM)...",
+        kernel_path, cfg.ram_mb
+    );
 
-    println!("Booting kernel from {:?} ({ram_mb} MiB RAM)...", kernel_path);
-    let mut serial = SerialConsole::new(std::io::stdout());
-    let reason = run_vcpu_loop(&vcpu, &mut serial)?;
-    println!("\nVM exited with reason: {reason}");
+    if gui {
+        let touch_out = Arc::new(Mutex::new(VecDeque::new()));
+        std::thread::spawn(move || {
+            let vcpu = match machine.partition.create_vcpu(0) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to create vCPU: {e}");
+                    return;
+                }
+            };
+            if let Err(e) = setup_64bit_vcpu(&vcpu, machine.entry_rip, BOOT_PARAMS_ADDR, 0x80000) {
+                eprintln!("Failed to setup 64-bit vCPU: {e}");
+                return;
+            }
+            let mut serial = SerialConsole::new(std::io::stdout());
+            if let Err(e) = run_vcpu_loop_with_mmio(&vcpu, &mut serial, &mut machine.mmio_bus) {
+                eprintln!("\nVM loop exited with error: {e}");
+            }
+            drop(machine.mem);
+        });
+
+        run_emulator_window(EmulatorConfig {
+            whpx_ready: true,
+            frame_in: Some(frame_out),
+            touch_out: Some(touch_out),
+            ..EmulatorConfig::default()
+        })?;
+    } else {
+        let vcpu = machine.partition.create_vcpu(0)?;
+        setup_64bit_vcpu(&vcpu, machine.entry_rip, BOOT_PARAMS_ADDR, 0x80000)?;
+        let mut serial = SerialConsole::new(std::io::stdout());
+        let reason = run_vcpu_loop_with_mmio(&vcpu, &mut serial, &mut machine.mmio_bus)?;
+        println!("\nVM exited with reason: {reason}");
+    }
+
     Ok(())
 }

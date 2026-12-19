@@ -377,6 +377,7 @@ name = "ferrum-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ferrum-vmm",
  "softbuffer",
  "winit",
 ]

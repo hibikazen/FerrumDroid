@@ -58,6 +58,8 @@ pub struct GuestMemory {
     size: usize,
 }
 
+unsafe impl Send for GuestMemory {}
+
 impl GuestMemory {
     pub fn new(size: usize) -> Result<Self> {
         let ptr = unsafe { VirtualAlloc(null_mut(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };

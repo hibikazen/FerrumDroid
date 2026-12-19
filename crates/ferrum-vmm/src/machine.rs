@@ -1,0 +1,141 @@
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use ferrum_whpx::{GuestMemory, Partition};
+
+use crate::linux::{load_bzimage, setup_long_mode_tables};
+use crate::mmio::MmioBus;
+use crate::virtio::blk::VirtioBlk;
+use crate::virtio::gpu::{SharedFrame, VirtioGpu};
+use crate::virtio::input::VirtioInput;
+use crate::virtio::VirtioMmio;
+
+pub const VIRTIO_MMIO_BASE: u64 = 0xD000_0000;
+pub const VIRTIO_MMIO_STRIDE: u64 = 0x1000;
+
+pub const VIRTIO_GPU_SLOT: u64 = 0;
+pub const VIRTIO_INPUT_SLOT: u64 = 1;
+pub const VIRTIO_BLK_SLOT: u64 = 2;
+
+#[derive(Debug, Clone)]
+pub struct MachineConfig {
+    pub ram_mb: usize,
+    pub width: u32,
+    pub height: u32,
+    pub kernel: PathBuf,
+    pub initrd: Option<PathBuf>,
+    pub disk: Option<PathBuf>,
+    pub cmdline: String,
+}
+
+impl MachineConfig {
+    /// Builds the full Linux kernel command line including `virtio_mmio.device=...` entries.
+    pub fn build_cmdline(&self) -> String {
+        let mut parts = vec![self.cmdline.trim().to_string()];
+        parts.push(format!(
+            "virtio_mmio.device=4K@0x{:x}:5",
+            VIRTIO_MMIO_BASE + VIRTIO_GPU_SLOT * VIRTIO_MMIO_STRIDE
+        ));
+        parts.push(format!(
+            "virtio_mmio.device=4K@0x{:x}:6",
+            VIRTIO_MMIO_BASE + VIRTIO_INPUT_SLOT * VIRTIO_MMIO_STRIDE
+        ));
+        if self.disk.is_some() {
+            parts.push(format!(
+                "virtio_mmio.device=4K@0x{:x}:7",
+                VIRTIO_MMIO_BASE + VIRTIO_BLK_SLOT * VIRTIO_MMIO_STRIDE
+            ));
+        }
+        parts.join(" ")
+    }
+}
+
+pub struct BuiltMachine {
+    pub partition: Partition,
+    pub mem: GuestMemory,
+    pub mmio_bus: MmioBus,
+    pub entry_rip: u64,
+}
+
+/// Constructs a 64-bit WHPX VM with VirtIO-GPU, VirtIO-Input, and optional VirtIO-Blk.
+pub fn build_machine(
+    cfg: &MachineConfig,
+    frame_out: Arc<Mutex<Option<SharedFrame>>>,
+) -> Result<BuiltMachine> {
+    let bzimage = std::fs::read(&cfg.kernel)
+        .with_context(|| format!("Failed to read kernel {:?}", cfg.kernel))?;
+    let initrd_bytes = match &cfg.initrd {
+        Some(p) => Some(std::fs::read(p).with_context(|| format!("Failed to read initrd {:?}", p))?),
+        None => None,
+    };
+
+    let partition = Partition::new_with_apic(1, true)?;
+    let mut mem = GuestMemory::new(cfg.ram_mb * 1024 * 1024)?;
+    setup_long_mode_tables(&mut mem)?;
+    partition.map_gpa_range(0x0, &mem)?;
+
+    let full_cmdline = cfg.build_cmdline();
+    let entry_rip = load_bzimage(&mut mem, &bzimage, initrd_bytes.as_deref(), &full_cmdline)?;
+
+    let mut mmio_bus = MmioBus::new();
+
+    let gpu = VirtioGpu::new(cfg.width, cfg.height, frame_out);
+    mmio_bus.register(
+        VIRTIO_MMIO_BASE + VIRTIO_GPU_SLOT * VIRTIO_MMIO_STRIDE,
+        VIRTIO_MMIO_STRIDE,
+        Box::new(VirtioMmio::new(gpu)),
+    );
+
+    let input = VirtioInput::new();
+    mmio_bus.register(
+        VIRTIO_MMIO_BASE + VIRTIO_INPUT_SLOT * VIRTIO_MMIO_STRIDE,
+        VIRTIO_MMIO_STRIDE,
+        Box::new(VirtioMmio::new(input)),
+    );
+
+    if let Some(disk_path) = &cfg.disk {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(disk_path)
+            .with_context(|| format!("Failed to open disk image {:?}", disk_path))?;
+        let blk = VirtioBlk::new(file)?;
+        mmio_bus.register(
+            VIRTIO_MMIO_BASE + VIRTIO_BLK_SLOT * VIRTIO_MMIO_STRIDE,
+            VIRTIO_MMIO_STRIDE,
+            Box::new(VirtioMmio::new(blk)),
+        );
+    }
+
+    Ok(BuiltMachine {
+        partition,
+        mem,
+        mmio_bus,
+        entry_rip,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_config_builds_virtio_mmio_cmdline() {
+        let cfg = MachineConfig {
+            ram_mb: 512,
+            width: 1280,
+            height: 720,
+            kernel: PathBuf::from("bzImage"),
+            initrd: None,
+            disk: Some(PathBuf::from("system.img")),
+            cmdline: String::from("console=ttyS0"),
+        };
+        let cmd = cfg.build_cmdline();
+        assert!(cmd.contains("console=ttyS0"));
+        assert!(cmd.contains("virtio_mmio.device=4K@0xd0000000:5"));
+        assert!(cmd.contains("virtio_mmio.device=4K@0xd0001000:6"));
+        assert!(cmd.contains("virtio_mmio.device=4K@0xd0002000:7"));
+    }
+}

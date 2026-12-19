@@ -258,7 +258,7 @@ impl<B: VirtioBackend> VirtioMmio<B> {
     }
 }
 
-impl<B: VirtioBackend> MmioDevice for VirtioMmio<B> {
+impl<B: VirtioBackend + Send> MmioDevice for VirtioMmio<B> {
     fn read(&mut self, offset: u64, data: &mut [u8]) {
         if offset >= 0x100 {
             self.backend.config_read(offset - 0x100, data);

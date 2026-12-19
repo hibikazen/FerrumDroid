@@ -1,5 +1,5 @@
 /// Trait implemented by memory-mapped I/O devices (e.g., VirtIO-MMIO).
-pub trait MmioDevice {
+pub trait MmioDevice: Send {
     fn read(&mut self, offset: u64, data: &mut [u8]);
     fn write(&mut self, offset: u64, data: &[u8]);
 }
@@ -7,7 +7,7 @@ pub trait MmioDevice {
 struct MmioRegion {
     base: u64,
     size: u64,
-    device: Box<dyn MmioDevice>,
+    device: Box<dyn MmioDevice + Send>,
 }
 
 /// Routes guest physical MMIO reads and writes to registered devices.
@@ -23,7 +23,7 @@ impl MmioBus {
         }
     }
 
-    pub fn register(&mut self, base: u64, size: u64, device: Box<dyn MmioDevice>) {
+    pub fn register(&mut self, base: u64, size: u64, device: Box<dyn MmioDevice + Send>) {
         self.regions.push(MmioRegion { base, size, device });
     }
 

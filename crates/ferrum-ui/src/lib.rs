@@ -1,9 +1,12 @@
 pub mod keymap;
 
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use ferrum_vmm::virtio::gpu::SharedFrame;
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -19,6 +22,8 @@ pub struct EmulatorConfig {
     pub width: u32,
     pub height: u32,
     pub whpx_ready: bool,
+    pub frame_in: Option<Arc<Mutex<Option<SharedFrame>>>>,
+    pub touch_out: Option<Arc<Mutex<VecDeque<TouchEvent>>>>,
 }
 
 impl Default for EmulatorConfig {
@@ -28,6 +33,8 @@ impl Default for EmulatorConfig {
             width: 1280,
             height: 720,
             whpx_ready: false,
+            frame_in: None,
+            touch_out: None,
         }
     }
 }
@@ -38,6 +45,7 @@ struct App {
     surface: Option<Surface<Rc<Window>, Rc<Window>>>,
     mapper: KeyMapper,
     last_touch: Option<(f32, f32)>,
+    mouse_down: bool,
 }
 
 impl App {
@@ -48,6 +56,23 @@ impl App {
             surface: None,
             mapper: KeyMapper::default(),
             last_touch: None,
+            mouse_down: false,
+        }
+    }
+
+    fn push_touch(&mut self, ev: TouchEvent) {
+        match ev {
+            TouchEvent::Down { x, y, .. } | TouchEvent::Move { x, y, .. } => {
+                self.last_touch = Some((x, y));
+            }
+            TouchEvent::Up { .. } => {
+                self.last_touch = None;
+            }
+        }
+        if let Some(q) = &self.config.touch_out {
+            if let Ok(mut guard) = q.lock() {
+                guard.push_back(ev);
+            }
         }
     }
 
@@ -70,56 +95,112 @@ impl App {
         let w = size.width as usize;
         let h = size.height as usize;
 
-        // Clean dark gradient background (0x00RRGGBB)
-        for y in 0..h {
-            let shade = 18 + ((y * 16) / h.max(1)) as u32;
-            let color = (shade << 16) | ((shade + 4) << 8) | (shade + 12);
-            let row_start = y * w;
-            for x in 0..w {
-                buffer[row_start + x] = color;
+        // If a guest VirtIO-GPU frame is available, blit & scale it directly to the window!
+        let guest_frame = self
+            .config
+            .frame_in
+            .as_ref()
+            .and_then(|f| f.lock().ok().and_then(|g| g.clone()));
+
+        if let Some(frame) = guest_frame {
+            let fw = frame.width as usize;
+            let fh = frame.height as usize;
+            if fw > 0 && fh > 0 && frame.pixels.len() >= fw * fh {
+                for y in 0..h {
+                    let sy = (y * fh) / h;
+                    let dst_row = y * w;
+                    let src_row = sy * fw;
+                    for x in 0..w {
+                        let sx = (x * fw) / w;
+                        buffer[dst_row + x] = frame.pixels[src_row + sx];
+                    }
+                }
             }
+        } else {
+            // Launcher / Standby background (0x00RRGGBB)
+            for y in 0..h {
+                let shade = 18 + ((y * 16) / h.max(1)) as u32;
+                let color = (shade << 16) | ((shade + 4) << 8) | (shade + 12);
+                let row_start = y * w;
+                for x in 0..w {
+                    buffer[row_start + x] = color;
+                }
+            }
+
+            let pad_x = w / 16;
+            let pad_y = h / 14;
+            draw_rect(
+                &mut buffer,
+                w,
+                h,
+                pad_x,
+                pad_y,
+                w.saturating_sub(pad_x * 2),
+                h.saturating_sub(pad_y * 2),
+                0x0010_141C,
+            );
+
+            let status_color = if self.config.whpx_ready {
+                0x0022_C55E
+            } else {
+                0x00F5_9E0B
+            };
+            draw_rect(
+                &mut buffer,
+                w,
+                h,
+                pad_x,
+                pad_y,
+                w.saturating_sub(pad_x * 2),
+                4,
+                status_color,
+            );
+
+            let dpad = self.mapper.dpad_center();
+            let dx = (dpad.x * w as f32) as usize;
+            let dy = (dpad.y * h as f32) as usize;
+            draw_rect(
+                &mut buffer,
+                w,
+                h,
+                dx.saturating_sub(32),
+                dy.saturating_sub(32),
+                64,
+                64,
+                0x002A_3444,
+            );
         }
 
-        // Draw Android viewport frame (16:9 centered area)
-        let pad_x = w / 16;
-        let pad_y = h / 14;
-        draw_rect(
-            &mut buffer,
-            w,
-            h,
-            pad_x,
-            pad_y,
-            w.saturating_sub(pad_x * 2),
-            h.saturating_sub(pad_y * 2),
-            0x0010_141C,
-        );
-
-        // Top status bar indicator (green if WHPX active, amber otherwise)
-        let status_color = if self.config.whpx_ready {
-            0x0022_C55E
-        } else {
-            0x00F5_9E0B
-        };
-        draw_rect(&mut buffer, w, h, pad_x, pad_y, w.saturating_sub(pad_x * 2), 4, status_color);
-
-        // Draw KeyMapper D-Pad overlay circle/box
-        let dpad = self.mapper.dpad_center();
-        let dx = (dpad.x * w as f32) as usize;
-        let dy = (dpad.y * h as f32) as usize;
-        draw_rect(&mut buffer, w, h, dx.saturating_sub(32), dy.saturating_sub(32), 64, 64, 0x002A_3444);
-
-        // Draw active touch indicator
+        // Draw active touch indicator overlay
         if let Some((tx, ty)) = self.last_touch {
             let px = (tx * w as f32) as usize;
             let py = (ty * h as f32) as usize;
-            draw_rect(&mut buffer, w, h, px.saturating_sub(10), py.saturating_sub(10), 20, 20, 0x00E1_4D2A);
+            draw_rect(
+                &mut buffer,
+                w,
+                h,
+                px.saturating_sub(10),
+                py.saturating_sub(10),
+                20,
+                20,
+                0x00E1_4D2A,
+            );
         }
 
         let _ = buffer.present();
     }
 }
 
-fn draw_rect(buf: &mut [u32], bw: usize, bh: usize, x: usize, y: usize, rw: usize, rh: usize, color: u32) {
+fn draw_rect(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    x: usize,
+    y: usize,
+    rw: usize,
+    rh: usize,
+    color: u32,
+) {
     let x_end = (x + rw).min(bw);
     let y_end = (y + rh).min(bh);
     for py in y..y_end {
@@ -161,31 +242,51 @@ impl ApplicationHandler for App {
                 if let Some(ch) = s.chars().next() {
                     let pressed = state == ElementState::Pressed;
                     if let Some(ev) = self.mapper.on_key(ch, pressed) {
-                        match ev {
-                            TouchEvent::Down { x, y, .. } | TouchEvent::Move { x, y, .. } => {
-                                self.last_touch = Some((x, y));
-                            }
-                            TouchEvent::Up { .. } => {
-                                self.last_touch = None;
-                            }
-                        }
+                        self.push_touch(ev);
                         if let Some(w) = &self.window {
                             w.request_redraw();
                         }
                     }
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.mouse_down {
+                    if let Some(size) = self.window.as_ref().map(|w| w.inner_size()) {
+                        if size.width > 0 && size.height > 0 {
+                            let nx = (position.x as f32 / size.width as f32).clamp(0.0, 1.0);
+                            let ny = (position.y as f32 / size.height as f32).clamp(0.0, 1.0);
+                            self.push_touch(TouchEvent::Move { id: 2, x: nx, y: ny });
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        }
+                    }
+                }
+            }
             WindowEvent::MouseInput {
-                state: ElementState::Released,
+                state,
                 button: MouseButton::Left,
                 ..
             } => {
-                self.last_touch = None;
+                self.mouse_down = state == ElementState::Pressed;
+                if !self.mouse_down {
+                    self.push_touch(TouchEvent::Up { id: 2 });
+                } else if let Some((x, y)) = self.last_touch {
+                    self.push_touch(TouchEvent::Down { id: 2, x, y });
+                }
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.config.frame_in.is_some() {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
         }
     }
 }

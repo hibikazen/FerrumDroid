@@ -1,4 +1,5 @@
 pub mod linux;
+pub mod machine;
 pub mod mmio;
 pub mod mmio_decode;
 pub mod serial;
