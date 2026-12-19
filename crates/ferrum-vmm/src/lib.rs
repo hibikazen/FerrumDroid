@@ -12,6 +12,7 @@ pub mod net_stack;
 pub mod pic;
 pub mod pit_rtc;
 pub mod serial;
+pub mod virgl_ffi;
 pub mod virtio;
 
 use std::io::Write;
