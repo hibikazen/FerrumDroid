@@ -167,6 +167,10 @@ impl AngleEgl {
         }
     }
 
+    pub fn make_current(&self) -> bool {
+        unsafe { (self.egl_make_current)(self.display, self.surface, self.surface, self.context) != 0 }
+    }
+
     pub fn clear_and_read_rgba(&self, r: f32, g: f32, b: f32, a: f32) -> Vec<u8> {
         let mut pixels = vec![0u8; (self.width * self.height * 4) as usize];
         unsafe {

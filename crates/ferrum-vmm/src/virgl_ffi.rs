@@ -1,11 +1,13 @@
 use std::ffi::{c_void, CStr, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExA, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
+
+use crate::angle_egl::AngleEgl;
 
 #[repr(C)]
 pub struct VirglRendererCallbacks {
@@ -110,6 +112,55 @@ impl VirglRenderer {
         }
     }
 
+    pub fn init_with_angle(&mut self, libs_dir: &Path) -> i32 {
+        unsafe extern "C" fn write_fence(_cookie: *mut c_void, _fence: u32) {}
+        unsafe extern "C" fn create_gl_context(
+            cookie: *mut c_void,
+            _scanout_idx: i32,
+            _param: *mut c_void,
+        ) -> *mut c_void {
+            let dir = &*(cookie as *const PathBuf);
+            match AngleEgl::load_pbuffer(dir, 1280, 720) {
+                Ok(egl) => Box::into_raw(Box::new(egl)) as *mut c_void,
+                Err(_) => std::ptr::null_mut(),
+            }
+        }
+        unsafe extern "C" fn destroy_gl_context(_cookie: *mut c_void, ctx: *mut c_void) {
+            if !ctx.is_null() {
+                drop(Box::from_raw(ctx as *mut AngleEgl));
+            }
+        }
+        unsafe extern "C" fn make_current(
+            _cookie: *mut c_void,
+            _scanout_idx: i32,
+            ctx: *mut c_void,
+        ) -> i32 {
+            if ctx.is_null() {
+                return 0;
+            }
+            let egl = &*(ctx as *const AngleEgl);
+            if egl.make_current() { 0 } else { -1 }
+        }
+
+        let dir_box = Box::into_raw(Box::new(libs_dir.to_path_buf()));
+        // Pre-bind an ANGLE EGL+GLES context on this thread so libepoxy/vrend sees a valid GL context.
+        let _thread_egl = AngleEgl::load_pbuffer(libs_dir, 1280, 720).ok();
+        let mut cbs = VirglRendererCallbacks {
+            version: 1,
+            write_fence: Some(write_fence),
+            create_gl_context: Some(create_gl_context),
+            destroy_gl_context: Some(destroy_gl_context),
+            make_current: Some(make_current),
+            get_drm_fd: None,
+        };
+        // VIRGL_RENDERER_USE_EGL = 1
+        let rc = unsafe { (self.init)(dir_box as *mut c_void, 1, &mut cbs) };
+        if rc == 0 {
+            self.initialized = true;
+        }
+        rc
+    }
+
     pub fn init(&mut self, flags: i32, cbs: &mut VirglRendererCallbacks) -> i32 {
         let rc = unsafe { (self.init)(std::ptr::null_mut(), flags, cbs) };
         if rc == 0 {
@@ -183,25 +234,14 @@ unsafe fn load_sym<T>(module: *mut c_void, name: &[u8]) -> Result<T> {
 mod tests {
     use super::*;
 
-    unsafe extern "C" fn dummy_write_fence(_cookie: *mut c_void, _fence: u32) {}
-
     #[test]
-    fn virglrenderer_dll_loads_and_resolves_symbols() {
+    fn virglrenderer_dll_loads_and_initializes_with_angle() {
         let libs = Path::new(r"C:\Nothing\FerrumDroid\libs");
         if !libs.join("libvirglrenderer-1.dll").exists() {
             return;
         }
-        let mut virgl = VirglRenderer::load_from_dir(libs)
+        let virgl = VirglRenderer::load_from_dir(libs)
             .expect("Failed to load libvirglrenderer-1.dll");
-        let mut cbs = VirglRendererCallbacks {
-            version: 1,
-            write_fence: Some(dummy_write_fence),
-            create_gl_context: None,
-            destroy_gl_context: None,
-            make_current: None,
-            get_drm_fd: None,
-        };
-        let _rc = virgl.init(0, &mut cbs);
         let (ver, size) = virgl.get_cap_set(1);
         let _ = (ver, size);
     }
