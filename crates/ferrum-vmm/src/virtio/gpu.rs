@@ -45,11 +45,18 @@ struct Resource2d {
     backing: Vec<(u64, u32)>,
 }
 
+struct Resource3d {
+    width: u32,
+    height: u32,
+    backing: Vec<(u64, u32)>,
+}
+
 /// VirtIO-GPU 2D/3D device that renders guest scanouts into a shared `SharedFrame`.
 pub struct VirtioGpu {
     width: u32,
     height: u32,
     resources: HashMap<u32, Resource2d>,
+    resources_3d: HashMap<u32, Resource3d>,
     scanout_resource: u32,
     frame_out: Arc<Mutex<Option<SharedFrame>>>,
     virgl: Option<VirglRenderer>,
@@ -61,9 +68,27 @@ impl VirtioGpu {
             width,
             height,
             resources: HashMap::new(),
+            resources_3d: HashMap::new(),
             scanout_resource: 0,
             frame_out,
             virgl: None,
+        }
+    }
+
+    fn publish_bgra_frame(&self, width: u32, height: u32, bgra: &[u8]) {
+        let mut out = Vec::with_capacity((width * height) as usize);
+        for chunk in bgra.chunks_exact(4) {
+            let px = ((chunk[2] as u32) << 16)
+                | ((chunk[1] as u32) << 8)
+                | (chunk[0] as u32);
+            out.push(px);
+        }
+        if let Ok(mut guard) = self.frame_out.lock() {
+            *guard = Some(SharedFrame {
+                width,
+                height,
+                pixels: out,
+            });
         }
     }
 
@@ -97,6 +122,9 @@ impl VirtioGpu {
             None
         };
 
+        if let Some(v) = &self.virgl {
+            v.ensure_current();
+        }
         let mut resp_type = VIRTIO_GPU_RESP_OK_NODATA;
         let mut resp_len = 24u32;
 
@@ -136,6 +164,7 @@ impl VirtioGpu {
             VIRTIO_GPU_CMD_RESOURCE_UNREF if req_desc.len >= 28 => {
                 let res_id = read_u32(ram, req_addr + 24);
                 self.resources.remove(&res_id);
+                self.resources_3d.remove(&res_id);
                 if let Some(v) = &self.virgl {
                     v.resource_unref(res_id);
                 }
@@ -173,6 +202,8 @@ impl VirtioGpu {
                 }
                 if let Some(res) = self.resources.get_mut(&res_id) {
                     res.backing = entries;
+                } else if let Some(res3) = self.resources_3d.get_mut(&res_id) {
+                    res3.backing = entries;
                 } else if self.virgl.is_none() {
                     resp_type = VIRTIO_GPU_RESP_ERR_UNSPEC;
                 }
@@ -202,20 +233,29 @@ impl VirtioGpu {
                 let res_id = read_u32(ram, req_addr + 40);
                 if res_id == self.scanout_resource {
                     if let Some(res) = self.resources.get(&res_id) {
-                        let mut out = Vec::with_capacity((res.width * res.height) as usize);
-                        for chunk in res.pixels.chunks_exact(4) {
-                            // Convert BGRA8 -> 0x00RRGGBB
-                            let px = ((chunk[2] as u32) << 16)
-                                | ((chunk[1] as u32) << 8)
-                                | (chunk[0] as u32);
-                            out.push(px);
-                        }
-                        if let Ok(mut guard) = self.frame_out.lock() {
-                            *guard = Some(SharedFrame {
-                                width: res.width,
-                                height: res.height,
-                                pixels: out,
-                            });
+                        self.publish_bgra_frame(res.width, res.height, &res.pixels);
+                    } else if let Some(res3) = self.resources_3d.get(&res_id) {
+                        if let Some(v) = &self.virgl {
+                            let w = res3.width;
+                            let h = res3.height;
+                            let mut buf = vec![0u8; (w as usize).saturating_mul(h as usize).saturating_mul(4)];
+                            if !buf.is_empty() {
+                                let mut iov = [VirglIovec {
+                                    iov_base: buf.as_mut_ptr() as *mut std::ffi::c_void,
+                                    iov_len: buf.len(),
+                                }];
+                                v.transfer_read_iov(
+                                    res_id,
+                                    0,
+                                    0,
+                                    w * 4,
+                                    0,
+                                    VirglBox { x: 0, y: 0, z: 0, w, h, d: 1 },
+                                    0,
+                                    &mut iov,
+                                );
+                                self.publish_bgra_frame(w, h, &buf);
+                            }
                         }
                     }
                 }
@@ -321,6 +361,14 @@ impl VirtioGpu {
                         flags,
                     });
                 }
+                self.resources_3d.insert(
+                    res_id,
+                    Resource3d {
+                        width,
+                        height,
+                        backing: Vec::new(),
+                    },
+                );
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
             VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D if req_desc.len >= 72 => {
@@ -339,7 +387,12 @@ impl VirtioGpu {
                 let stride = read_u32(ram, req_addr + 64);
                 let layer_stride = read_u32(ram, req_addr + 68);
                 if let Some(v) = &self.virgl {
-                    v.transfer_write_iov(res_id, ctx_id, level, stride, layer_stride, bx, offset, &mut []);
+                    let mut iovs = self
+                        .resources_3d
+                        .get(&res_id)
+                        .map(|r| backing_to_iovs(&r.backing, ram))
+                        .unwrap_or_default();
+                    v.transfer_write_iov(res_id, ctx_id, level, stride, layer_stride, bx, offset, &mut iovs);
                 }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
@@ -359,14 +412,19 @@ impl VirtioGpu {
                 let stride = read_u32(ram, req_addr + 64);
                 let layer_stride = read_u32(ram, req_addr + 68);
                 if let Some(v) = &self.virgl {
-                    v.transfer_read_iov(res_id, ctx_id, level, stride, layer_stride, bx, offset, &mut []);
+                    let mut iovs = self
+                        .resources_3d
+                        .get(&res_id)
+                        .map(|r| backing_to_iovs(&r.backing, ram))
+                        .unwrap_or_default();
+                    v.transfer_read_iov(res_id, ctx_id, level, stride, layer_stride, bx, offset, &mut iovs);
                 }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
-            VIRTIO_GPU_CMD_SUBMIT_3D if req_desc.len >= 28 => {
+            VIRTIO_GPU_CMD_SUBMIT_3D if req_desc.len >= 32 => {
                 let ctx_id = read_u32(ram, req_addr + 8) as i32;
                 let size = read_u32(ram, req_addr + 24) as usize;
-                let cmd_off = req_addr + 28;
+                let cmd_off = req_addr + 32;
                 if let Some(v) = &self.virgl {
                     if cmd_off.saturating_add(size) <= req_addr + (req_desc.len as usize) {
                         v.submit_cmd(ctx_id, &mut ram[cmd_off..cmd_off + size]);
@@ -391,6 +449,24 @@ impl VirtioGpu {
         }
         0
     }
+}
+
+fn backing_to_iovs(backing: &[(u64, u32)], ram: &mut [u8]) -> Vec<VirglIovec> {
+    backing
+        .iter()
+        .filter_map(|&(addr, len)| {
+            let a = addr as usize;
+            let l = len as usize;
+            if a.saturating_add(l) <= ram.len() {
+                Some(VirglIovec {
+                    iov_base: ram[a..].as_mut_ptr() as *mut std::ffi::c_void,
+                    iov_len: l,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn read_u32(buf: &[u8], off: usize) -> u32 {

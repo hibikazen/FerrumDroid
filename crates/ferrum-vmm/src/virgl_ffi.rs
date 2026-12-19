@@ -5,9 +5,9 @@ use anyhow::{Context, Result};
 use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
 use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC, HDC};
 use windows_sys::Win32::Graphics::OpenGL::{
-    wglCreateContext, wglDeleteContext, wglMakeCurrent, ChoosePixelFormat, SetPixelFormat, HGLRC,
-    PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA,
-    PIXELFORMATDESCRIPTOR,
+    wglCreateContext, wglDeleteContext, wglGetCurrentContext, wglMakeCurrent, ChoosePixelFormat,
+    SetPixelFormat, HGLRC, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_SUPPORT_OPENGL,
+    PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExA, LOAD_WITH_ALTERED_SEARCH_PATH,
@@ -132,6 +132,8 @@ pub struct VirglRenderer {
     transfer_read_iov: FnVirglRendererTransferReadIov,
     initialized: bool,
     cookie: *mut c_void,
+    wgl_hdc: HDC,
+    wgl_hglrc: HGLRC,
     _wgl_guard: Option<Box<dyn std::any::Any + Send>>,
 }
 
@@ -170,6 +172,8 @@ impl VirglRenderer {
                 transfer_read_iov: load_sym(module, b"virgl_renderer_transfer_read_iov\0")?,
                 initialized: false,
                 cookie: 1usize as *mut c_void,
+                wgl_hdc: std::ptr::null_mut(),
+                wgl_hglrc: std::ptr::null_mut(),
                 _wgl_guard: None,
             })
         }
@@ -288,10 +292,27 @@ impl VirglRenderer {
         if rc == 0 {
             self.initialized = true;
             if let Some(p) = primary {
+                self.wgl_hdc = p.hdc;
+                self.wgl_hglrc = p.hglrc;
                 self._wgl_guard = Some(p);
+                // Release from init thread so the vCPU thread can bind it via ensure_current().
+                unsafe {
+                    wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+                }
             }
         }
         rc
+    }
+
+    /// Ensures the WGL OpenGL context is current on the calling thread (e.g. vCPU thread).
+    pub fn ensure_current(&self) {
+        if !self.wgl_hglrc.is_null() && !self.wgl_hdc.is_null() {
+            unsafe {
+                if wglGetCurrentContext() != self.wgl_hglrc {
+                    wglMakeCurrent(self.wgl_hdc, self.wgl_hglrc);
+                }
+            }
+        }
     }
 
     pub fn init_with_angle(&mut self, libs_dir: &Path) -> i32 {
