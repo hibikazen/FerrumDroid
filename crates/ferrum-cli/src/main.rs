@@ -249,6 +249,12 @@ fn run_vm(args: &[String]) -> Result<()> {
     );
 
     if gui {
+        let stop_timer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        spawn_timer_thread(
+            machine.partition.clone(),
+            machine.ioapic.clone(),
+            stop_timer.clone(),
+        );
         std::thread::spawn(move || {
             let vcpu = match machine.partition.create_vcpu(0) {
                 Ok(v) => v,
@@ -265,6 +271,7 @@ fn run_vm(args: &[String]) -> Result<()> {
             if let Err(e) = run_vcpu_loop_with_mmio(&vcpu, &mut serial, &mut machine.mmio_bus) {
                 eprintln!("\nVM loop exited with error: {e}");
             }
+            stop_timer.store(true, std::sync::atomic::Ordering::Relaxed);
             drop(machine.mem);
         });
 
