@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use ferrum_vmm::linux::{load_bzimage, setup_64bit_vcpu, BOOT_PARAMS_ADDR};
 use ferrum_vmm::serial::SerialConsole;
-use ferrum_vmm::{create_64bit_vm, run_vcpu_loop};
+use ferrum_vmm::{create_64bit_vm_with_apic, run_vcpu_loop};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -91,7 +91,7 @@ fn run_vm(args: &[String]) -> Result<()> {
         None => None,
     };
 
-    let (partition, mut mem) = create_64bit_vm(ram_mb * 1024 * 1024)?;
+    let (partition, mut mem) = create_64bit_vm_with_apic(ram_mb * 1024 * 1024, true)?;
     let entry = load_bzimage(&mut mem, &bzimage, initrd_bytes.as_deref(), &cmdline)?;
 
     let vcpu = partition.create_vcpu(0)?;

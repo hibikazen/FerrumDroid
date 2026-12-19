@@ -118,6 +118,10 @@ pub struct Partition {
 
 impl Partition {
     pub fn new(processor_count: u32) -> Result<Self> {
+        Self::new_with_apic(processor_count, false)
+    }
+
+    pub fn new_with_apic(processor_count: u32, enable_xapic: bool) -> Result<Self> {
         let mut handle: WHV_PARTITION_HANDLE = 0;
         let hr = unsafe { WHvCreatePartition(&mut handle) };
         check_hr("WHvCreatePartition", hr)?;
@@ -136,10 +140,41 @@ impl Partition {
         };
         check_hr("WHvSetPartitionProperty(ProcessorCount)", hr)?;
 
+        if enable_xapic {
+            let mut apic_prop: WHV_PARTITION_PROPERTY = unsafe { zeroed() };
+            apic_prop.LocalApicEmulationMode = WHvX64LocalApicEmulationModeXApic;
+            let hr = unsafe {
+                WHvSetPartitionProperty(
+                    partition.handle,
+                    WHvPartitionPropertyCodeLocalApicEmulationMode,
+                    &apic_prop as *const _ as *const c_void,
+                    size_of::<WHV_PARTITION_PROPERTY>() as u32,
+                )
+            };
+            check_hr("WHvSetPartitionProperty(LocalApicEmulationMode)", hr)?;
+        }
+
         let hr = unsafe { WHvSetupPartition(partition.handle) };
         check_hr("WHvSetupPartition", hr)?;
 
         Ok(partition)
+    }
+
+    pub fn request_interrupt(&self, vector: u32) -> Result<()> {
+        let mut ctrl: WHV_INTERRUPT_CONTROL = unsafe { zeroed() };
+        ctrl._bitfield = (WHvX64InterruptTypeFixed as u64)
+            | ((WHvX64InterruptDestinationModePhysical as u64) << 8)
+            | ((WHvX64InterruptTriggerModeEdge as u64) << 12);
+        ctrl.Destination = 0;
+        ctrl.Vector = vector;
+        let hr = unsafe {
+            WHvRequestInterrupt(
+                self.handle,
+                &ctrl,
+                size_of::<WHV_INTERRUPT_CONTROL>() as u32,
+            )
+        };
+        check_hr("WHvRequestInterrupt", hr)
     }
 
     pub fn map_gpa_range(&self, guest_addr: u64, mem: &GuestMemory) -> Result<()> {

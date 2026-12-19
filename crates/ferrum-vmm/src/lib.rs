@@ -1,4 +1,5 @@
 pub mod linux;
+pub mod mmio;
 pub mod serial;
 
 use std::io::Write;
@@ -35,6 +36,12 @@ pub fn run_vcpu_loop<W: Write>(
                 } else {
                     let val = if SerialConsole::<W>::is_com1_port(port) {
                         serial.read_port(port) as u64
+                    } else if port == 0x61 {
+                        // Legacy speaker / PIT refresh toggle bit
+                        0x20
+                    } else if (0xCF8..=0xCFF).contains(&port) {
+                        // PCI config space: no PCI bus present yet
+                        0xFFFF_FFFF
                     } else {
                         0xFF
                     };
@@ -43,6 +50,28 @@ pub fn run_vcpu_loop<W: Write>(
                     let mut rip: WHV_REGISTER_VALUE = unsafe { zeroed() };
                     rip.Reg64 = next_rip;
                     vcpu.set_registers(&[WHvX64RegisterRax, WHvX64RegisterRip], &[rax, rip])?;
+                }
+            }
+            WHvRunVpExitReasonX64MsrAccess => {
+                let msr = unsafe { exit.Anonymous.MsrAccess };
+                let is_write = unsafe { (msr.AccessInfo.AsUINT32 & 1) != 0 };
+                let next_rip = exit.VpContext.Rip + insn_len_from_ctx(&exit.VpContext);
+                if is_write {
+                    let mut rip: WHV_REGISTER_VALUE = unsafe { zeroed() };
+                    rip.Reg64 = next_rip;
+                    vcpu.set_registers(&[WHvX64RegisterRip], &[rip])?;
+                } else {
+                    // Return 0 in EDX:EAX for unhandled RDMSR
+                    let mut rax: WHV_REGISTER_VALUE = unsafe { zeroed() };
+                    rax.Reg64 = 0;
+                    let mut rdx: WHV_REGISTER_VALUE = unsafe { zeroed() };
+                    rdx.Reg64 = 0;
+                    let mut rip: WHV_REGISTER_VALUE = unsafe { zeroed() };
+                    rip.Reg64 = next_rip;
+                    vcpu.set_registers(
+                        &[WHvX64RegisterRax, WHvX64RegisterRdx, WHvX64RegisterRip],
+                        &[rax, rdx, rip],
+                    )?;
                 }
             }
             WHvRunVpExitReasonX64Cpuid => {
@@ -81,7 +110,15 @@ fn insn_len_from_ctx(ctx: &WHV_VP_EXIT_CONTEXT) -> u64 {
 
 /// Convenience helper to create a WHPX partition, map RAM, and set up 64-bit Long Mode tables.
 pub fn create_64bit_vm(ram_bytes: usize) -> Result<(Partition, GuestMemory)> {
-    let partition = Partition::new(1)?;
+    create_64bit_vm_with_apic(ram_bytes, false)
+}
+
+/// Same as `create_64bit_vm`, with optional in-kernel WHPX xAPIC emulation (recommended for Linux guests).
+pub fn create_64bit_vm_with_apic(
+    ram_bytes: usize,
+    enable_xapic: bool,
+) -> Result<(Partition, GuestMemory)> {
+    let partition = Partition::new_with_apic(1, enable_xapic)?;
     let mut mem = GuestMemory::new(ram_bytes)?;
     linux::setup_long_mode_tables(&mut mem)?;
     partition.map_gpa_range(0x0, &mem)?;
@@ -126,5 +163,32 @@ mod tests {
 
         let output = String::from_utf8(serial.into_inner()).unwrap();
         assert_eq!(output, "FerrumDroid!\n");
+    }
+
+    #[test]
+    fn cpuid_and_legacy_io_test() {
+        let (partition, mut mem) = create_64bit_vm(2 * 1024 * 1024).unwrap();
+
+        // xor eax, eax (31 C0); cpuid (0F A2); in al, 0x61 (E4 61); hlt (F4)
+        let code: &[u8] = &[0x31, 0xC0, 0x0F, 0xA2, 0xE4, 0x61, 0xF4];
+        mem.write_bytes(linux::KERNEL_ADDR as usize, code).unwrap();
+
+        let vcpu = partition.create_vcpu(0).unwrap();
+        linux::setup_64bit_vcpu(&vcpu, linux::KERNEL_ADDR, 0, 0x80000).unwrap();
+
+        let mut serial = SerialConsole::new(Vec::<u8>::new());
+        let reason = run_vcpu_loop(&vcpu, &mut serial).unwrap();
+        assert_eq!(reason, WHvRunVpExitReasonX64Halt);
+
+        let mut rax = [unsafe { zeroed::<WHV_REGISTER_VALUE>() }];
+        vcpu.get_registers(&[WHvX64RegisterRax], &mut rax).unwrap();
+        assert_eq!(unsafe { rax[0].Reg64 } & 0xFF, 0x20);
+    }
+
+    #[test]
+    fn xapic_partition_and_interrupt_request_test() {
+        let (partition, _mem) = create_64bit_vm_with_apic(2 * 1024 * 1024, true).unwrap();
+        let _vcpu = partition.create_vcpu(0).unwrap();
+        partition.request_interrupt(0x30).unwrap();
     }
 }
