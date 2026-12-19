@@ -138,6 +138,9 @@ pub trait VirtioBackend {
     fn config_write(&mut self, _offset: u64, _data: &[u8]) {}
     fn num_queues(&self) -> usize;
     fn queue_notify(&mut self, queue_idx: usize, queues: &mut [VirtQueue], ram: &mut [u8]) -> bool;
+    fn poll(&mut self, _queues: &mut [VirtQueue], _ram: &mut [u8]) -> bool {
+        false
+    }
 }
 
 pub type IrqNotifier = Box<dyn Fn() + Send>;
@@ -328,6 +331,24 @@ impl<B: VirtioBackend + Send> MmioDevice for VirtioMmio<B> {
         if data.len() == 4 {
             let val = u32::from_le_bytes(data.try_into().unwrap());
             self.write_u32(offset, val);
+        }
+    }
+
+    fn poll(&mut self) {
+        if (self.status & VIRTIO_STATUS_DRIVER_OK) == 0 {
+            return;
+        }
+        let raise_irq = if let Some(mut ram_view) = self.ram {
+            let ram = ram_view.as_mut_slice();
+            self.backend.poll(&mut self.queues, ram)
+        } else {
+            false
+        };
+        if raise_irq {
+            self.interrupt_status |= 1;
+            if let Some(cb) = &self.irq_notifier {
+                cb();
+            }
         }
     }
 }

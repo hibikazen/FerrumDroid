@@ -2,6 +2,7 @@
 pub trait MmioDevice: Send {
     fn read(&mut self, offset: u64, data: &mut [u8]);
     fn write(&mut self, offset: u64, data: &[u8]);
+    fn poll(&mut self) {}
 }
 
 struct MmioRegion {
@@ -45,6 +46,12 @@ impl MmioBus {
             }
         }
         false
+    }
+
+    pub fn poll(&mut self) {
+        for r in &mut self.regions {
+            r.device.poll();
+        }
     }
 }
 

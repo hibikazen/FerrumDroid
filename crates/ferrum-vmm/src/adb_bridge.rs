@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 pub struct AdbBridge {
     addr: SocketAddr,
     running: Arc<AtomicBool>,
+    session_id: Arc<AtomicU64>,
     rx_from_adb: Arc<Mutex<Vec<u8>>>,
     tx_to_adb: Arc<Mutex<Vec<u8>>>,
 }
@@ -20,10 +21,12 @@ impl AdbBridge {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let running = Arc::new(AtomicBool::new(true));
+        let session_id = Arc::new(AtomicU64::new(0));
         let rx_from_adb = Arc::new(Mutex::new(Vec::new()));
         let tx_to_adb = Arc::new(Mutex::new(Vec::new()));
 
         let r_flag = running.clone();
+        let sess = session_id.clone();
         let rx_buf = rx_from_adb.clone();
         let tx_buf = tx_to_adb.clone();
 
@@ -34,6 +37,13 @@ impl AdbBridge {
                 if active.is_none() {
                     if let Ok((stream, _)) = listener.accept() {
                         let _ = stream.set_nonblocking(true);
+                        if let Ok(mut g) = rx_buf.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = tx_buf.lock() {
+                            g.clear();
+                        }
+                        sess.fetch_add(1, Ordering::Relaxed);
                         active = Some(stream);
                     }
                 }
@@ -67,9 +77,14 @@ impl AdbBridge {
         Ok(Self {
             addr,
             running,
+            session_id,
             rx_from_adb,
             tx_to_adb,
         })
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id.load(Ordering::Relaxed)
     }
 
     pub fn local_addr(&self) -> SocketAddr {

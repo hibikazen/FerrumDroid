@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
-use super::{VirtQueue, VirtioBackend, VRING_DESC_F_WRITE};
+use super::{VirtQueue, VirtioBackend, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+use crate::adb_bridge::AdbBridge;
 use crate::net_stack::UserNetStack;
 
 pub const VIRTIO_NET_ID: u32 = 1;
@@ -31,6 +33,15 @@ impl VirtioNet {
         }
     }
 
+    pub fn with_adb_bridge(mac: [u8; 6], adb: Arc<AdbBridge>) -> Self {
+        Self {
+            mac,
+            rx_packets: VecDeque::new(),
+            tx_packets: VecDeque::new(),
+            net_stack: UserNetStack::with_adb_bridge(adb),
+        }
+    }
+
     pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
         self.rx_packets.push_back(frame);
     }
@@ -42,16 +53,36 @@ impl VirtioNet {
     pub fn process_tx(&mut self, queue: &mut VirtQueue, ram: &mut [u8]) -> usize {
         let mut count = 0;
         while let Some(head) = queue.pop_avail(ram) {
-            if let Some(desc) = queue.read_desc(ram, head) {
-                let addr = desc.addr as usize;
-                let len = desc.len as usize;
-                if addr.saturating_add(len) <= ram.len() && len > VIRTIO_NET_HDR_LEN {
-                    let frame = ram[addr + VIRTIO_NET_HDR_LEN..addr + len].to_vec();
-                    if let Some(reply) = self.net_stack.handle_tx_frame(&frame) {
-                        self.rx_packets.push_back(reply);
-                    }
-                    self.tx_packets.push_back(frame);
+            let mut raw = Vec::new();
+            let mut cur = Some(head);
+            let mut hops = 0usize;
+            while let Some(idx) = cur {
+                if hops > queue.size as usize {
+                    break;
                 }
+                hops += 1;
+                let Some(desc) = queue.read_desc(ram, idx) else {
+                    break;
+                };
+                if (desc.flags & VRING_DESC_F_WRITE) == 0 {
+                    let addr = desc.addr as usize;
+                    let len = desc.len as usize;
+                    if addr.saturating_add(len) <= ram.len() {
+                        raw.extend_from_slice(&ram[addr..addr + len]);
+                    }
+                }
+                cur = if (desc.flags & VRING_DESC_F_NEXT) != 0 {
+                    Some(desc.next)
+                } else {
+                    None
+                };
+            }
+            if raw.len() > VIRTIO_NET_HDR_LEN {
+                let frame = raw[VIRTIO_NET_HDR_LEN..].to_vec();
+                if let Some(reply) = self.net_stack.handle_tx_frame(&frame) {
+                    self.rx_packets.push_back(reply);
+                }
+                self.tx_packets.push_back(frame);
             }
             queue.push_used(ram, head, 0);
             count += 1;
@@ -112,9 +143,23 @@ impl VirtioBackend for VirtioNet {
     fn queue_notify(&mut self, queue_idx: usize, queues: &mut [VirtQueue], ram: &mut [u8]) -> bool {
         match queue_idx {
             0 => queues.get_mut(0).is_some_and(|q| self.process_rx(q, ram) > 0),
-            1 => queues.get_mut(1).is_some_and(|q| self.process_tx(q, ram) > 0),
+            1 => {
+                let tx_done = queues.get_mut(1).is_some_and(|q| self.process_tx(q, ram) > 0);
+                let rx_done = queues.get_mut(0).is_some_and(|q| self.process_rx(q, ram) > 0);
+                tx_done || rx_done
+            }
             _ => false,
         }
+    }
+
+    fn poll(&mut self, queues: &mut [VirtQueue], ram: &mut [u8]) -> bool {
+        for frame in self.net_stack.poll() {
+            self.rx_packets.push_back(frame);
+        }
+        if self.rx_packets.is_empty() {
+            return false;
+        }
+        queues.get_mut(0).is_some_and(|q| self.process_rx(q, ram) > 0)
     }
 }
 

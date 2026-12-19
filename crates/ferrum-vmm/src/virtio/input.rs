@@ -155,6 +155,11 @@ impl VirtioBackend for VirtioInput {
                 cfg[12..14].copy_from_slice(&0x5678u16.to_le_bytes());
                 cfg[14..16].copy_from_slice(&1u16.to_le_bytes());
             }
+            (0x10, 0x00) => {
+                // VIRTIO_INPUT_CFG_PROP_BITS: INPUT_PROP_DIRECT (bit 1)
+                cfg[2] = 1;
+                cfg[8] = 1 << 1;
+            }
             (0x11, 0x01) => {
                 // EV_KEY bitmap (BTN_TOUCH = 0x14A)
                 cfg[2] = 64;
@@ -178,10 +183,15 @@ impl VirtioBackend for VirtioInput {
                     cfg[8 + byte_idx] |= 1 << bit;
                 }
             }
-            (0x12, _) => {
-                // VIRTIO_INPUT_CFG_ABS_INFO (min=0, max=32767)
+            (0x12, subsel) => {
+                // VIRTIO_INPUT_CFG_ABS_INFO (min=0, max depends on axis)
                 cfg[2] = 20;
-                cfg[12..16].copy_from_slice(&32767i32.to_le_bytes());
+                let max: i32 = match subsel as u16 {
+                    ABS_MT_SLOT => 9, // 10 multitouch slots (0..=9); >1024 fails input_mt_init_slots with -EINVAL
+                    ABS_MT_TRACKING_ID => 65535,
+                    _ => 32767,
+                };
+                cfg[12..16].copy_from_slice(&max.to_le_bytes());
             }
             _ => {}
         }
@@ -207,10 +217,15 @@ impl VirtioBackend for VirtioInput {
 
     fn queue_notify(&mut self, queue_idx: usize, queues: &mut [VirtQueue], ram: &mut [u8]) -> bool {
         if queue_idx == 0 {
-            self.drain_external_touches();
-            if let Some(q) = queues.get_mut(0) {
-                return self.flush_to_queue(q, ram) > 0;
-            }
+            return self.poll(queues, ram);
+        }
+        false
+    }
+
+    fn poll(&mut self, queues: &mut [VirtQueue], ram: &mut [u8]) -> bool {
+        self.drain_external_touches();
+        if let Some(q) = queues.get_mut(0) {
+            return self.flush_to_queue(q, ram) > 0;
         }
         false
     }
@@ -249,5 +264,23 @@ mod tests {
         // First event: EV_ABS (3), ABS_MT_SLOT (0x2F), value 0
         assert_eq!(u16::from_le_bytes(ram[0x4000..0x4002].try_into().unwrap()), EV_ABS);
         assert_eq!(u16::from_le_bytes(ram[0x4002..0x4004].try_into().unwrap()), ABS_MT_SLOT);
+    }
+
+    #[test]
+    fn virtio_input_reports_valid_mt_slots_and_direct_prop() {
+        let mut input = VirtioInput::new();
+        let mut buf = [0u8; 32];
+
+        // ABS_MT_SLOT max must be 9 (10 slots) so Linux input_mt_init_slots succeeds
+        input.config_write(0, &[0x12, ABS_MT_SLOT as u8]);
+        input.config_read(0, &mut buf);
+        assert_eq!(buf[2], 20);
+        assert_eq!(i32::from_le_bytes(buf[12..16].try_into().unwrap()), 9);
+
+        // INPUT_PROP_DIRECT (bit 1)
+        input.config_write(0, &[0x10, 0x00]);
+        input.config_read(0, &mut buf);
+        assert_eq!(buf[2], 1);
+        assert_eq!(buf[8], 0x02);
     }
 }

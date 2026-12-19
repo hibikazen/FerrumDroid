@@ -44,6 +44,7 @@ pub fn run_vcpu_loop_with_mmio<W: Write>(
     let mut pit_rtc = PitRtc::default();
     let mut pic = Pic8259::default();
     loop {
+        mmio_bus.poll();
         let exit = vcpu.run()?;
         #[allow(non_upper_case_globals)]
         match exit.ExitReason {

@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use ferrum_whpx::{GuestMemory, Partition};
 
 use crate::acpi::setup_acpi_tables;
+use crate::adb_bridge::AdbBridge;
 use crate::ioapic::{IoApic, IoApicState, IOAPIC_BASE, IOAPIC_SIZE};
 use crate::linux::{load_bzimage, setup_long_mode_tables};
 use crate::mmio::MmioBus;
@@ -67,6 +68,7 @@ pub struct BuiltMachine {
     pub mmio_bus: MmioBus,
     pub ioapic: Arc<Mutex<IoApicState>>,
     pub entry_rip: u64,
+    pub adb_bridge: Option<Arc<AdbBridge>>,
 }
 
 /// Constructs a 64-bit WHPX VM with VirtIO-GPU, VirtIO-Input, and optional VirtIO-Blk.
@@ -148,7 +150,11 @@ pub fn build_machine(
         );
     }
 
-    let net = VirtioNet::default();
+    let adb_bridge = AdbBridge::bind(5555).ok().map(Arc::new);
+    let net = match &adb_bridge {
+        Some(adb) => VirtioNet::with_adb_bridge([0x52, 0x54, 0x00, 0xFE, 0x44, 0x01], adb.clone()),
+        None => VirtioNet::default(),
+    };
     let mut net_mmio = VirtioMmio::new(net);
     net_mmio.attach_ram_and_irq(ram_view, make_irq(11));
     mmio_bus.register(
@@ -163,6 +169,7 @@ pub fn build_machine(
         mmio_bus,
         ioapic: ioapic_state,
         entry_rip,
+        adb_bridge,
     })
 }
 
