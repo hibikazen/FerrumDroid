@@ -264,8 +264,6 @@ impl VirtioGpu {
                 let res_id = read_u32(ram, req_addr + 40);
                 if res_id == self.scanout_resource {
                     if let Some(res) = self.resources.get(&res_id) {
-                        let nz = res.pixels.iter().filter(|&&b| b != 0).count();
-                        eprintln!("[virtio-gpu] FLUSH 2D res_id={res_id} {}x{} nonzero_bytes={nz}", res.width, res.height);
                         self.publish_bgra_frame(res.width, res.height, &res.pixels);
                     } else if let Some(res3) = self.resources_3d.get(&res_id) {
                         if let Some(v) = &self.virgl {
@@ -277,7 +275,7 @@ impl VirtioGpu {
                                     iov_base: buf.as_mut_ptr() as *mut std::ffi::c_void,
                                     iov_len: buf.len(),
                                 }];
-                                let rc = v.transfer_read_iov(
+                                v.transfer_read_iov(
                                     res_id,
                                     0,
                                     0,
@@ -287,13 +285,9 @@ impl VirtioGpu {
                                     0,
                                     &mut iov,
                                 );
-                                let nz = buf.iter().filter(|&&b| b != 0).count();
-                                eprintln!("[virtio-gpu] FLUSH 3D res_id={res_id} {w}x{h} rc={rc} nonzero_bytes={nz}");
                                 self.publish_bgra_frame(w, h, &buf);
                             }
                         }
-                    } else {
-                        eprintln!("[virtio-gpu] FLUSH unknown res_id={res_id}");
                     }
                 }
             }
