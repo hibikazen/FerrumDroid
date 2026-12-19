@@ -12,5 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+ferrum-ui = { path = "../ferrum-ui" }
 ferrum-vmm = { path = "../ferrum-vmm" }
 ferrum-whpx = { path = "../ferrum-whpx" }

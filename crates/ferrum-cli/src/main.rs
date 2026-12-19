@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use ferrum_ui::{run_emulator_window, EmulatorConfig};
 use ferrum_vmm::linux::{load_bzimage, setup_64bit_vcpu, BOOT_PARAMS_ADDR};
 use ferrum_vmm::serial::SerialConsole;
 use ferrum_vmm::{create_64bit_vm_with_apic, run_vcpu_loop};
@@ -8,7 +9,8 @@ use ferrum_vmm::{create_64bit_vm_with_apic, run_vcpu_loop};
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("doctor") | None => run_doctor(),
+        None | Some("ui") => run_ui(),
+        Some("doctor") => run_doctor(),
         Some("run") => run_vm(&args[1..]),
         Some(cmd) => {
             eprintln!("Unknown command: {cmd}");
@@ -20,10 +22,19 @@ fn main() -> Result<()> {
 
 fn print_usage() {
     eprintln!("Usage:");
+    eprintln!("  ferrumdroid [ui]");
     eprintln!("  ferrumdroid doctor");
     eprintln!(
         "  ferrumdroid run --kernel <bzImage> [--initrd <path>] [--cmdline <str>] [--ram-mb <MB>]"
     );
+}
+
+fn run_ui() -> Result<()> {
+    let whpx_ready = ferrum_whpx::is_hypervisor_present().unwrap_or(false);
+    run_emulator_window(EmulatorConfig {
+        whpx_ready,
+        ..EmulatorConfig::default()
+    })
 }
 
 fn run_doctor() -> Result<()> {

@@ -1,6 +1,7 @@
 pub mod linux;
 pub mod mmio;
 pub mod serial;
+pub mod virtio;
 
 use std::io::Write;
 use std::mem::zeroed;

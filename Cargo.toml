@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ferrum-whpx",
     "crates/ferrum-vmm",
+    "crates/ferrum-ui",
     "crates/ferrum-cli",
 ]
 
