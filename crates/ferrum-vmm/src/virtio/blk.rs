@@ -142,8 +142,13 @@ impl VirtioBackend for VirtioBlk {
         1
     }
 
-    fn queue_notify(&mut self, _queue_idx: usize, _queues: &mut [VirtQueue]) {
-        // Queue processing with guest RAM is invoked by the VMM bus loop.
+    fn queue_notify(&mut self, queue_idx: usize, queues: &mut [VirtQueue], ram: &mut [u8]) -> bool {
+        if queue_idx == 0 {
+            if let Some(q) = queues.get_mut(0) {
+                return self.process_queue(q, ram) > 0;
+            }
+        }
+        false
     }
 }
 

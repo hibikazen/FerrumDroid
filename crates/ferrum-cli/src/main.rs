@@ -120,7 +120,8 @@ fn run_vm(args: &[String]) -> Result<()> {
     };
 
     let frame_out: Arc<Mutex<Option<SharedFrame>>> = Arc::new(Mutex::new(None));
-    let mut machine = build_machine(&cfg, frame_out.clone())?;
+    let touch_out = Arc::new(Mutex::new(VecDeque::new()));
+    let mut machine = build_machine(&cfg, frame_out.clone(), Some(touch_out.clone()))?;
 
     println!(
         "Booting kernel {:?} ({} MiB RAM)...",
@@ -128,7 +129,6 @@ fn run_vm(args: &[String]) -> Result<()> {
     );
 
     if gui {
-        let touch_out = Arc::new(Mutex::new(VecDeque::new()));
         std::thread::spawn(move || {
             let vcpu = match machine.partition.create_vcpu(0) {
                 Ok(v) => v,

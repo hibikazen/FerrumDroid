@@ -118,6 +118,9 @@ pub struct Partition {
     handle: WHV_PARTITION_HANDLE,
 }
 
+unsafe impl Send for Partition {}
+unsafe impl Sync for Partition {}
+
 impl Partition {
     pub fn new(processor_count: u32) -> Result<Self> {
         Self::new_with_apic(processor_count, false)

@@ -1,6 +1,14 @@
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use super::{VirtQueue, VirtioBackend, VRING_DESC_F_WRITE};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GuestTouchEvent {
+    Down { id: u8, x: f32, y: f32 },
+    Move { id: u8, x: f32, y: f32 },
+    Up { id: u8 },
+}
 
 pub const VIRTIO_INPUT_ID: u32 = 18;
 
@@ -36,11 +44,41 @@ impl VirtioInputEvent {
 #[derive(Default)]
 pub struct VirtioInput {
     pending: VecDeque<VirtioInputEvent>,
+    external_queue: Option<Arc<Mutex<VecDeque<GuestTouchEvent>>>>,
 }
 
 impl VirtioInput {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_shared_queue(queue: Arc<Mutex<VecDeque<GuestTouchEvent>>>) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            external_queue: Some(queue),
+        }
+    }
+
+    pub fn drain_external_touches(&mut self) {
+        let Some(ext) = &self.external_queue else {
+            return;
+        };
+        let mut drained = Vec::new();
+        if let Ok(mut guard) = ext.lock() {
+            while let Some(ev) = guard.pop_front() {
+                drained.push(ev);
+            }
+        }
+        for ev in drained {
+            match ev {
+                GuestTouchEvent::Down { id, x, y } | GuestTouchEvent::Move { id, x, y } => {
+                    self.push_touch_down(id as i32, x, y);
+                }
+                GuestTouchEvent::Up { id } => {
+                    self.push_touch_up(id as i32);
+                }
+            }
+        }
     }
 
     pub fn push_touch_down(&mut self, slot: i32, norm_x: f32, norm_y: f32) {
@@ -102,7 +140,15 @@ impl VirtioBackend for VirtioInput {
         2
     }
 
-    fn queue_notify(&mut self, _queue_idx: usize, _queues: &mut [VirtQueue]) {}
+    fn queue_notify(&mut self, queue_idx: usize, queues: &mut [VirtQueue], ram: &mut [u8]) -> bool {
+        if queue_idx == 0 {
+            self.drain_external_touches();
+            if let Some(q) = queues.get_mut(0) {
+                return self.flush_to_queue(q, ram) > 0;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]

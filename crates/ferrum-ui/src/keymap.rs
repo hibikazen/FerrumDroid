@@ -1,16 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
+pub use ferrum_vmm::virtio::input::GuestTouchEvent as TouchEvent;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TouchPoint {
     pub x: f32,
     pub y: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum TouchEvent {
-    Down { id: u8, x: f32, y: f32 },
-    Move { id: u8, x: f32, y: f32 },
-    Up { id: u8 },
 }
 
 /// Maps PC keyboard keys (WASD virtual d-pad + action keys) to normalized [0.0..1.0] touch coordinates.

@@ -4,6 +4,31 @@ pub mod input;
 
 use crate::mmio::MmioDevice;
 
+/// Safe handle to guest RAM bytes for VirtIO DMA descriptor processing.
+///
+/// # Safety
+/// The caller must guarantee the underlying `GuestMemory` outlives any `VirtioMmio`
+/// using this view and is not freed while the VMM is running.
+#[derive(Clone, Copy)]
+pub struct GuestRamView {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for GuestRamView {}
+
+impl GuestRamView {
+    /// # Safety
+    /// `ptr` must point to `len` valid, writable bytes for the lifetime of the VM.
+    pub unsafe fn from_raw_parts(ptr: *mut u8, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
 pub const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt"
 pub const VIRTIO_MMIO_VERSION: u32 = 2;
 pub const VIRTIO_VENDOR_ID: u32 = 0x5252_4546; // "FERR"
@@ -110,8 +135,10 @@ pub trait VirtioBackend {
     fn features(&self) -> u64;
     fn config_read(&self, offset: u64, data: &mut [u8]);
     fn num_queues(&self) -> usize;
-    fn queue_notify(&mut self, queue_idx: usize, queues: &mut [VirtQueue]);
+    fn queue_notify(&mut self, queue_idx: usize, queues: &mut [VirtQueue], ram: &mut [u8]) -> bool;
 }
+
+pub type IrqNotifier = Box<dyn Fn() + Send>;
 
 /// VirtIO-MMIO v2 transport wrapper.
 pub struct VirtioMmio<B: VirtioBackend> {
@@ -124,6 +151,8 @@ pub struct VirtioMmio<B: VirtioBackend> {
     status: u32,
     interrupt_status: u32,
     config_generation: u32,
+    ram: Option<GuestRamView>,
+    irq_notifier: Option<IrqNotifier>,
 }
 
 impl<B: VirtioBackend> VirtioMmio<B> {
@@ -141,7 +170,14 @@ impl<B: VirtioBackend> VirtioMmio<B> {
             status: 0,
             interrupt_status: 0,
             config_generation: 0,
+            ram: None,
+            irq_notifier: None,
         }
+    }
+
+    pub fn attach_ram_and_irq(&mut self, ram: GuestRamView, irq_notifier: IrqNotifier) {
+        self.ram = Some(ram);
+        self.irq_notifier = Some(irq_notifier);
     }
 
     pub fn backend_mut(&mut self) -> &mut B {
@@ -207,8 +243,18 @@ impl<B: VirtioBackend> VirtioMmio<B> {
             }
             0x050 => {
                 let q_idx = val as usize;
-                self.backend.queue_notify(q_idx, &mut self.queues);
-                self.interrupt_status |= 1;
+                let raised_irq = if let Some(mut ram_view) = self.ram {
+                    self.backend
+                        .queue_notify(q_idx, &mut self.queues, ram_view.as_mut_slice())
+                } else {
+                    false
+                };
+                if raised_irq {
+                    self.interrupt_status |= 1;
+                    if let Some(notify) = &self.irq_notifier {
+                        notify();
+                    }
+                }
             }
             0x064 => self.interrupt_status &= !val,
             0x070 => {
