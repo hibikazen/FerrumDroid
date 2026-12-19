@@ -176,9 +176,13 @@ pub fn load_bzimage(
     let kernel_payload = &bzimage[payload_offset..];
     mem.write_bytes(KERNEL_ADDR as usize, kernel_payload)?;
 
-    // Optional initrd placed after kernel, 4 KiB aligned
+    // Optional initrd placed safely above decompressed kernel BSS (64 MiB if RAM allows)
     if let Some(rd) = initrd {
-        let rd_addr = ((KERNEL_ADDR as usize + kernel_payload.len() + 0xFFF) & !0xFFF) as u32;
+        let rd_addr = if mem.size() >= 128 * 1024 * 1024 {
+            0x0400_0000u32
+        } else {
+            ((KERNEL_ADDR as usize + kernel_payload.len() + 0xFFF) & !0xFFF) as u32
+        };
         mem.write_bytes(rd_addr as usize, rd)?;
         boot_params[0x218..0x21C].copy_from_slice(&rd_addr.to_le_bytes());
         boot_params[0x21C..0x220].copy_from_slice(&(rd.len() as u32).to_le_bytes());
