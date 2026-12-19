@@ -167,6 +167,8 @@ pub fn load_bzimage(
     boot_params[0x210] = 0xFF;
     // loadflags |= LOADED_HIGH (0x01)
     boot_params[0x211] |= 0x01;
+    // acpi_rsdp_addr (offset 0x070 in boot_params)
+    boot_params[0x070..0x078].copy_from_slice(&crate::acpi::RSDP_ADDR.to_le_bytes());
     // cmd_line_ptr
     boot_params[0x228..0x22C].copy_from_slice(&(CMDLINE_ADDR as u32).to_le_bytes());
 

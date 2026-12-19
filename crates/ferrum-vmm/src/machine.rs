@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use ferrum_whpx::{GuestMemory, Partition};
 
+use crate::acpi::setup_acpi_tables;
 use crate::linux::{load_bzimage, setup_long_mode_tables};
 use crate::mmio::MmioBus;
 use crate::virtio::blk::VirtioBlk;
 use crate::virtio::gpu::{SharedFrame, VirtioGpu};
 use crate::virtio::input::{GuestTouchEvent, VirtioInput};
+use crate::virtio::net::VirtioNet;
 use crate::virtio::{GuestRamView, VirtioMmio};
 
 pub const VIRTIO_MMIO_BASE: u64 = 0xD000_0000;
@@ -19,6 +21,7 @@ pub const VIRTIO_MMIO_STRIDE: u64 = 0x1000;
 pub const VIRTIO_GPU_SLOT: u64 = 0;
 pub const VIRTIO_INPUT_SLOT: u64 = 1;
 pub const VIRTIO_BLK_SLOT: u64 = 2;
+pub const VIRTIO_NET_SLOT: u64 = 3;
 
 #[derive(Debug, Clone)]
 pub struct MachineConfig {
@@ -49,6 +52,10 @@ impl MachineConfig {
                 VIRTIO_MMIO_BASE + VIRTIO_BLK_SLOT * VIRTIO_MMIO_STRIDE
             ));
         }
+        parts.push(format!(
+            "virtio_mmio.device=4K@0x{:x}:8",
+            VIRTIO_MMIO_BASE + VIRTIO_NET_SLOT * VIRTIO_MMIO_STRIDE
+        ));
         parts.join(" ")
     }
 }
@@ -76,6 +83,7 @@ pub fn build_machine(
     let partition = Arc::new(Partition::new_with_apic(1, true)?);
     let mut mem = GuestMemory::new(cfg.ram_mb * 1024 * 1024)?;
     setup_long_mode_tables(&mut mem)?;
+    setup_acpi_tables(&mut mem, 1)?;
     partition.map_gpa_range(0x0, &mem)?;
 
     let full_cmdline = cfg.build_cmdline();
@@ -124,6 +132,16 @@ pub fn build_machine(
         );
     }
 
+    let net = VirtioNet::default();
+    let mut net_mmio = VirtioMmio::new(net);
+    let p_net = partition.clone();
+    net_mmio.attach_ram_and_irq(ram_view, Box::new(move || { let _ = p_net.request_interrupt(0x28); }));
+    mmio_bus.register(
+        VIRTIO_MMIO_BASE + VIRTIO_NET_SLOT * VIRTIO_MMIO_STRIDE,
+        VIRTIO_MMIO_STRIDE,
+        Box::new(net_mmio),
+    );
+
     Ok(BuiltMachine {
         partition,
         mem,
@@ -152,5 +170,6 @@ mod tests {
         assert!(cmd.contains("virtio_mmio.device=4K@0xd0000000:5"));
         assert!(cmd.contains("virtio_mmio.device=4K@0xd0001000:6"));
         assert!(cmd.contains("virtio_mmio.device=4K@0xd0002000:7"));
+        assert!(cmd.contains("virtio_mmio.device=4K@0xd0003000:8"));
     }
 }

@@ -1,7 +1,9 @@
+pub mod acpi;
 pub mod linux;
 pub mod machine;
 pub mod mmio;
 pub mod mmio_decode;
+pub mod pit_rtc;
 pub mod serial;
 pub mod virtio;
 
@@ -12,6 +14,7 @@ use anyhow::Result;
 use ferrum_whpx::{sys::*, GuestMemory, Partition, Vcpu};
 
 use crate::mmio::MmioBus;
+use crate::pit_rtc::PitRtc;
 use crate::serial::SerialConsole;
 
 /// Runs a single-vCPU VM exit loop until HLT, handling COM1 serial I/O, MSRs, MMIO, and CPUID.
@@ -29,6 +32,7 @@ pub fn run_vcpu_loop_with_mmio<W: Write>(
     serial: &mut SerialConsole<W>,
     mmio_bus: &mut MmioBus,
 ) -> Result<WHV_RUN_VP_EXIT_REASON> {
+    let mut pit_rtc = PitRtc::default();
     loop {
         let exit = vcpu.run()?;
         #[allow(non_upper_case_globals)]
@@ -43,6 +47,8 @@ pub fn run_vcpu_loop_with_mmio<W: Write>(
                 if is_write {
                     if SerialConsole::<W>::is_com1_port(port) {
                         serial.write_port(port, io.Rax as u8);
+                    } else if PitRtc::is_port(port) {
+                        pit_rtc.write_port(port, io.Rax as u8);
                     }
                     let mut rip: WHV_REGISTER_VALUE = unsafe { zeroed() };
                     rip.Reg64 = next_rip;
@@ -50,9 +56,8 @@ pub fn run_vcpu_loop_with_mmio<W: Write>(
                 } else {
                     let val = if SerialConsole::<W>::is_com1_port(port) {
                         serial.read_port(port) as u64
-                    } else if port == 0x61 {
-                        // Legacy speaker / PIT refresh toggle bit
-                        0x20
+                    } else if PitRtc::is_port(port) {
+                        pit_rtc.read_port(port) as u64
                     } else if (0xCF8..=0xCFF).contains(&port) {
                         // PCI config space: no PCI bus present yet
                         0xFFFF_FFFF
@@ -199,7 +204,7 @@ mod tests {
 
         let mut rax = [unsafe { zeroed::<WHV_REGISTER_VALUE>() }];
         vcpu.get_registers(&[WHvX64RegisterRax], &mut rax).unwrap();
-        assert_eq!(unsafe { rax[0].Reg64 } & 0xFF, 0x20);
+        assert_eq!(unsafe { rax[0].Reg64 } & 0x20, 0x20);
     }
 
     #[test]
