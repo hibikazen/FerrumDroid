@@ -437,6 +437,7 @@ impl VirtioGpu {
                 if let Some(v) = &self.virgl {
                     if cmd_off.saturating_add(size) <= req_addr + (req_desc.len as usize) {
                         v.submit_cmd(ctx_id, &mut ram[cmd_off..cmd_off + size]);
+                        v.poll();
                     }
                 }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
@@ -446,6 +447,9 @@ impl VirtioGpu {
             }
         }
 
+        let mut hdr_tail = [0u8; 20];
+        hdr_tail.copy_from_slice(&ram[req_addr + 4..req_addr + 24]);
+
         if let Some(rd) = resp_desc {
             if (rd.flags & VRING_DESC_F_WRITE) != 0
                 && rd.len >= 24
@@ -453,6 +457,7 @@ impl VirtioGpu {
             {
                 let r = rd.addr as usize;
                 ram[r..r + 4].copy_from_slice(&resp_type.to_le_bytes());
+                ram[r + 4..r + 24].copy_from_slice(&hdr_tail);
                 return resp_len;
             }
         }
