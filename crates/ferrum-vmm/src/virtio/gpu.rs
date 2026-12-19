@@ -107,20 +107,40 @@ impl VirtioGpu {
     }
 
     fn handle_cmd(&mut self, queue: &VirtQueue, ram: &mut [u8], head: u16) -> u32 {
-        let Some(req_desc) = queue.read_desc(ram, head) else {
+        let mut req_chain: Vec<(u64, u32)> = Vec::new();
+        let mut resp_desc = None;
+        let mut cur = Some(head);
+        let mut hops = 0usize;
+        while let Some(idx) = cur {
+            if hops > queue.size as usize {
+                break;
+            }
+            hops += 1;
+            let Some(d) = queue.read_desc(ram, idx) else {
+                break;
+            };
+            if (d.flags & VRING_DESC_F_WRITE) != 0 {
+                if resp_desc.is_none() {
+                    resp_desc = Some(d);
+                }
+            } else {
+                req_chain.push((d.addr, d.len));
+            }
+            cur = if (d.flags & VRING_DESC_F_NEXT) != 0 {
+                Some(d.next)
+            } else {
+                None
+            };
+        }
+        let Some(&(req_addr_u64, req_len_u32)) = req_chain.first() else {
             return 0;
         };
-        if req_desc.len < 24 || (req_desc.addr as usize) + (req_desc.len as usize) > ram.len() {
+        if req_len_u32 < 24 || (req_addr_u64 as usize) + (req_len_u32 as usize) > ram.len() {
             return 0;
         }
-        let req_addr = req_desc.addr as usize;
+        let req_addr = req_addr_u64 as usize;
+        let req_len = req_len_u32 as usize;
         let cmd_type = u32::from_le_bytes(ram[req_addr..req_addr + 4].try_into().unwrap());
-
-        let resp_desc = if (req_desc.flags & VRING_DESC_F_NEXT) != 0 {
-            queue.read_desc(ram, req_desc.next)
-        } else {
-            None
-        };
 
         if let Some(v) = &self.virgl {
             v.ensure_current();
@@ -146,7 +166,7 @@ impl VirtioGpu {
                     }
                 }
             }
-            VIRTIO_GPU_CMD_RESOURCE_CREATE_2D if req_desc.len >= 40 => {
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_2D if req_len >= 40 => {
                 let res_id = read_u32(ram, req_addr + 24);
                 let w = read_u32(ram, req_addr + 32);
                 let h = read_u32(ram, req_addr + 36);
@@ -161,7 +181,7 @@ impl VirtioGpu {
                     },
                 );
             }
-            VIRTIO_GPU_CMD_RESOURCE_UNREF if req_desc.len >= 28 => {
+            VIRTIO_GPU_CMD_RESOURCE_UNREF if req_len >= 28 => {
                 let res_id = read_u32(ram, req_addr + 24);
                 self.resources.remove(&res_id);
                 self.resources_3d.remove(&res_id);
@@ -169,17 +189,27 @@ impl VirtioGpu {
                     v.resource_unref(res_id);
                 }
             }
-            VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING if req_desc.len >= 32 => {
+            VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING if req_len >= 32 => {
                 let res_id = read_u32(ram, req_addr + 24);
                 let nr_entries = read_u32(ram, req_addr + 28) as usize;
-                let entries_off = req_addr + 32;
                 let mut entries = Vec::with_capacity(nr_entries);
-                for i in 0..nr_entries {
-                    let off = entries_off + i * 16;
-                    if off + 16 <= req_addr + (req_desc.len as usize) {
+                if req_len >= 32 + nr_entries * 16 {
+                    for i in 0..nr_entries {
+                        let off = req_addr + 32 + i * 16;
                         let addr = u64::from_le_bytes(ram[off..off + 8].try_into().unwrap());
                         let len = read_u32(ram, off + 8);
                         entries.push((addr, len));
+                    }
+                } else if let Some(&(ent_addr, ent_len)) = req_chain.get(1) {
+                    let ea = ent_addr as usize;
+                    let el = ent_len as usize;
+                    if ea.saturating_add(el) <= ram.len() {
+                        for i in 0..nr_entries.min(el / 16) {
+                            let off = ea + i * 16;
+                            let addr = u64::from_le_bytes(ram[off..off + 8].try_into().unwrap());
+                            let len = read_u32(ram, off + 8);
+                            entries.push((addr, len));
+                        }
                     }
                 }
                 if let Some(v) = &self.virgl {
@@ -208,12 +238,12 @@ impl VirtioGpu {
                     resp_type = VIRTIO_GPU_RESP_ERR_UNSPEC;
                 }
             }
-            VIRTIO_GPU_CMD_SET_SCANOUT if req_desc.len >= 48 => {
+            VIRTIO_GPU_CMD_SET_SCANOUT if req_len >= 48 => {
                 let res_id = read_u32(ram, req_addr + 44);
                 eprintln!("[virtio-gpu] SET_SCANOUT res_id={res_id}");
                 self.scanout_resource = res_id;
             }
-            VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D if req_desc.len >= 56 => {
+            VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D if req_len >= 56 => {
                 let res_id = read_u32(ram, req_addr + 48);
                 if let Some(res) = self.resources.get_mut(&res_id) {
                     // Copy linear backing pages into resource pixel buffer
@@ -230,7 +260,7 @@ impl VirtioGpu {
                     resp_type = VIRTIO_GPU_RESP_ERR_UNSPEC;
                 }
             }
-            VIRTIO_GPU_CMD_RESOURCE_FLUSH if req_desc.len >= 44 => {
+            VIRTIO_GPU_CMD_RESOURCE_FLUSH if req_len >= 44 => {
                 let res_id = read_u32(ram, req_addr + 40);
                 if res_id == self.scanout_resource {
                     if let Some(res) = self.resources.get(&res_id) {
@@ -288,7 +318,7 @@ impl VirtioGpu {
                     }
                 }
             }
-            VIRTIO_GPU_CMD_GET_CAPSET if req_desc.len >= 32 => {
+            VIRTIO_GPU_CMD_GET_CAPSET if req_len >= 32 => {
                 let capset_id = read_u32(ram, req_addr + 24);
                 let capset_ver = read_u32(ram, req_addr + 28);
                 resp_type = VIRTIO_GPU_RESP_OK_CAPSET;
@@ -326,7 +356,7 @@ impl VirtioGpu {
                 }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
-            VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE if req_desc.len >= 28 => {
+            VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE if req_len >= 28 => {
                 let ctx_id = read_u32(ram, req_addr + 16) as i32;
                 let res_id = read_u32(ram, req_addr + 24) as i32;
                 if let Some(v) = &self.virgl {
@@ -334,7 +364,7 @@ impl VirtioGpu {
                 }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
-            VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE if req_desc.len >= 28 => {
+            VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE if req_len >= 28 => {
                 let ctx_id = read_u32(ram, req_addr + 16) as i32;
                 let res_id = read_u32(ram, req_addr + 24) as i32;
                 if let Some(v) = &self.virgl {
@@ -342,7 +372,7 @@ impl VirtioGpu {
                 }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
-            VIRTIO_GPU_CMD_RESOURCE_CREATE_3D if req_desc.len >= 72 => {
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_3D if req_len >= 72 => {
                 let res_id = read_u32(ram, req_addr + 24);
                 let target = read_u32(ram, req_addr + 28);
                 let format = read_u32(ram, req_addr + 32);
@@ -380,7 +410,7 @@ impl VirtioGpu {
                 );
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
-            VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D if req_desc.len >= 72 => {
+            VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D if req_len >= 72 => {
                 let ctx_id = read_u32(ram, req_addr + 16);
                 let bx = VirglBox {
                     x: read_u32(ram, req_addr + 24),
@@ -405,7 +435,7 @@ impl VirtioGpu {
                 }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
-            VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D if req_desc.len >= 72 => {
+            VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D if req_len >= 72 => {
                 let ctx_id = read_u32(ram, req_addr + 16);
                 let bx = VirglBox {
                     x: read_u32(ram, req_addr + 24),
@@ -430,14 +460,21 @@ impl VirtioGpu {
                 }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
             }
-            VIRTIO_GPU_CMD_SUBMIT_3D if req_desc.len >= 32 => {
+            VIRTIO_GPU_CMD_SUBMIT_3D if req_len >= 32 => {
                 let ctx_id = read_u32(ram, req_addr + 16) as i32;
                 let size = read_u32(ram, req_addr + 24) as usize;
                 let cmd_off = req_addr + 32;
                 if let Some(v) = &self.virgl {
-                    if cmd_off.saturating_add(size) <= req_addr + (req_desc.len as usize) {
+                    if cmd_off.saturating_add(size) <= req_addr + req_len {
                         v.submit_cmd(ctx_id, &mut ram[cmd_off..cmd_off + size]);
                         v.poll();
+                    } else if let Some(&(c_addr, c_len)) = req_chain.get(1) {
+                        let ca = c_addr as usize;
+                        let cl = (c_len as usize).min(size);
+                        if ca.saturating_add(cl) <= ram.len() {
+                            v.submit_cmd(ctx_id, &mut ram[ca..ca + cl]);
+                            v.poll();
+                        }
                     }
                 }
                 resp_type = VIRTIO_GPU_RESP_OK_NODATA;
