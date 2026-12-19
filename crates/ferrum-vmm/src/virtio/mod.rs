@@ -1,4 +1,6 @@
 pub mod blk;
+pub mod gpu;
+pub mod input;
 
 use crate::mmio::MmioDevice;
 

@@ -1,5 +1,6 @@
 pub mod linux;
 pub mod mmio;
+pub mod mmio_decode;
 pub mod serial;
 pub mod virtio;
 
@@ -9,12 +10,23 @@ use std::mem::zeroed;
 use anyhow::Result;
 use ferrum_whpx::{sys::*, GuestMemory, Partition, Vcpu};
 
+use crate::mmio::MmioBus;
 use crate::serial::SerialConsole;
 
-/// Runs a single-vCPU VM exit loop until HLT, handling COM1 serial I/O and CPUID.
+/// Runs a single-vCPU VM exit loop until HLT, handling COM1 serial I/O, MSRs, MMIO, and CPUID.
 pub fn run_vcpu_loop<W: Write>(
     vcpu: &Vcpu<'_>,
     serial: &mut SerialConsole<W>,
+) -> Result<WHV_RUN_VP_EXIT_REASON> {
+    let mut bus = MmioBus::new();
+    run_vcpu_loop_with_mmio(vcpu, serial, &mut bus)
+}
+
+/// Runs a single-vCPU VM exit loop with an active `MmioBus`.
+pub fn run_vcpu_loop_with_mmio<W: Write>(
+    vcpu: &Vcpu<'_>,
+    serial: &mut SerialConsole<W>,
+    mmio_bus: &mut MmioBus,
 ) -> Result<WHV_RUN_VP_EXIT_REASON> {
     loop {
         let exit = vcpu.run()?;
@@ -93,6 +105,9 @@ pub fn run_vcpu_loop<W: Write>(
                     ],
                     &regs,
                 )?;
+            }
+            WHvRunVpExitReasonMemoryAccess => {
+                mmio_decode::handle_mmio_exit(vcpu, &exit, mmio_bus)?;
             }
             other => {
                 anyhow::bail!(
@@ -191,5 +206,58 @@ mod tests {
         let (partition, _mem) = create_64bit_vm_with_apic(2 * 1024 * 1024, true).unwrap();
         let _vcpu = partition.create_vcpu(0).unwrap();
         partition.request_interrupt(0x30).unwrap();
+    }
+
+    #[test]
+    fn mmio_exit_executes_mov_against_bus_test() {
+        use std::sync::{Arc, Mutex};
+
+        struct TestReg(Arc<Mutex<u32>>);
+        impl mmio::MmioDevice for TestReg {
+            fn read(&mut self, offset: u64, data: &mut [u8]) {
+                if offset == 0 && data.len() == 4 {
+                    data.copy_from_slice(&self.0.lock().unwrap().to_le_bytes());
+                }
+            }
+            fn write(&mut self, offset: u64, data: &[u8]) {
+                if offset == 0 && data.len() == 4 {
+                    *self.0.lock().unwrap() = u32::from_le_bytes(data.try_into().unwrap());
+                }
+            }
+        }
+
+        let (partition, mut mem) = create_64bit_vm(2 * 1024 * 1024).unwrap();
+        let reg_val = Arc::new(Mutex::new(0u32));
+        let mut bus = MmioBus::new();
+        bus.register(0xD000_0000, 0x1000, Box::new(TestReg(reg_val.clone())));
+
+        // 64-bit guest code:
+        // mov edi, 0xD0000000  (BF 00 00 00 D0)
+        // mov eax, 0x12345678  (B8 78 56 34 12)
+        // mov [rdi], eax       (89 07)
+        // xor eax, eax         (31 C0)
+        // mov eax, [rdi]       (8B 07)
+        // hlt                  (F4)
+        let code: &[u8] = &[
+            0xBF, 0x00, 0x00, 0x00, 0xD0,
+            0xB8, 0x78, 0x56, 0x34, 0x12,
+            0x89, 0x07,
+            0x31, 0xC0,
+            0x8B, 0x07,
+            0xF4,
+        ];
+        mem.write_bytes(linux::KERNEL_ADDR as usize, code).unwrap();
+
+        let vcpu = partition.create_vcpu(0).unwrap();
+        linux::setup_64bit_vcpu(&vcpu, linux::KERNEL_ADDR, 0, 0x80000).unwrap();
+
+        let mut serial = SerialConsole::new(Vec::<u8>::new());
+        let reason = run_vcpu_loop_with_mmio(&vcpu, &mut serial, &mut bus).unwrap();
+        assert_eq!(reason, WHvRunVpExitReasonX64Halt);
+        assert_eq!(*reg_val.lock().unwrap(), 0x1234_5678);
+
+        let mut rax = [unsafe { zeroed::<WHV_REGISTER_VALUE>() }];
+        vcpu.get_registers(&[WHvX64RegisterRax], &mut rax).unwrap();
+        assert_eq!(unsafe { rax[0].Reg64 }, 0x1234_5678);
     }
 }

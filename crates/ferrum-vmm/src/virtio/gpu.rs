@@ -1,0 +1,316 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use super::{VirtQueue, VirtioBackend, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+
+pub const VIRTIO_GPU_ID: u32 = 16;
+
+pub const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
+pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+pub const VIRTIO_GPU_CMD_RESOURCE_UNREF: u32 = 0x0102;
+pub const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
+pub const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
+pub const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
+pub const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+
+pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
+pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+pub const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
+
+#[derive(Debug, Clone)]
+pub struct SharedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>, // 0x00RRGGBB for softbuffer
+}
+
+struct Resource2d {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>, // BGRA8 / RGBA8 raw 4-bpp
+    backing: Vec<(u64, u32)>,
+}
+
+/// VirtIO-GPU 2D device that renders guest scanouts into a shared `SharedFrame`.
+pub struct VirtioGpu {
+    width: u32,
+    height: u32,
+    resources: HashMap<u32, Resource2d>,
+    scanout_resource: u32,
+    frame_out: Arc<Mutex<Option<SharedFrame>>>,
+}
+
+impl VirtioGpu {
+    pub fn new(width: u32, height: u32, frame_out: Arc<Mutex<Option<SharedFrame>>>) -> Self {
+        Self {
+            width,
+            height,
+            resources: HashMap::new(),
+            scanout_resource: 0,
+            frame_out,
+        }
+    }
+
+    pub fn process_control_queue(&mut self, queue: &mut VirtQueue, ram: &mut [u8]) -> usize {
+        let mut count = 0;
+        while let Some(head) = queue.pop_avail(ram) {
+            let written = self.handle_cmd(queue, ram, head);
+            queue.push_used(ram, head, written);
+            count += 1;
+        }
+        count
+    }
+
+    fn handle_cmd(&mut self, queue: &VirtQueue, ram: &mut [u8], head: u16) -> u32 {
+        let Some(req_desc) = queue.read_desc(ram, head) else {
+            return 0;
+        };
+        if req_desc.len < 24 || (req_desc.addr as usize) + (req_desc.len as usize) > ram.len() {
+            return 0;
+        }
+        let req_addr = req_desc.addr as usize;
+        let cmd_type = u32::from_le_bytes(ram[req_addr..req_addr + 4].try_into().unwrap());
+
+        let resp_desc = if (req_desc.flags & VRING_DESC_F_NEXT) != 0 {
+            queue.read_desc(ram, req_desc.next)
+        } else {
+            None
+        };
+
+        let mut resp_type = VIRTIO_GPU_RESP_OK_NODATA;
+        let mut resp_len = 24u32;
+
+        match cmd_type {
+            VIRTIO_GPU_CMD_GET_DISPLAY_INFO => {
+                resp_type = VIRTIO_GPU_RESP_OK_DISPLAY_INFO;
+                if let Some(rd) = resp_desc {
+                    if (rd.flags & VRING_DESC_F_WRITE) != 0
+                        && rd.len >= 48
+                        && (rd.addr as usize) + 48 <= ram.len()
+                    {
+                        let r = rd.addr as usize;
+                        ram[r..r + 48].fill(0);
+                        // pmodes[0].r: x=0, y=0, width, height, enabled=1
+                        ram[r + 32..r + 36].copy_from_slice(&self.width.to_le_bytes());
+                        ram[r + 36..r + 40].copy_from_slice(&self.height.to_le_bytes());
+                        ram[r + 40..r + 44].copy_from_slice(&1u32.to_le_bytes());
+                        resp_len = 48;
+                    }
+                }
+            }
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_2D if req_desc.len >= 40 => {
+                let res_id = read_u32(ram, req_addr + 24);
+                let w = read_u32(ram, req_addr + 32);
+                let h = read_u32(ram, req_addr + 36);
+                let byte_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                self.resources.insert(
+                    res_id,
+                    Resource2d {
+                        width: w,
+                        height: h,
+                        pixels: vec![0; byte_len],
+                        backing: Vec::new(),
+                    },
+                );
+            }
+            VIRTIO_GPU_CMD_RESOURCE_UNREF if req_desc.len >= 28 => {
+                let res_id = read_u32(ram, req_addr + 24);
+                self.resources.remove(&res_id);
+            }
+            VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING if req_desc.len >= 32 => {
+                let res_id = read_u32(ram, req_addr + 24);
+                let nr_entries = read_u32(ram, req_addr + 28) as usize;
+                let entries_off = req_addr + 32;
+                if let Some(res) = self.resources.get_mut(&res_id) {
+                    res.backing.clear();
+                    for i in 0..nr_entries {
+                        let off = entries_off + i * 16;
+                        if off + 16 <= req_addr + (req_desc.len as usize) {
+                            let addr = u64::from_le_bytes(ram[off..off + 8].try_into().unwrap());
+                            let len = read_u32(ram, off + 8);
+                            res.backing.push((addr, len));
+                        }
+                    }
+                } else {
+                    resp_type = VIRTIO_GPU_RESP_ERR_UNSPEC;
+                }
+            }
+            VIRTIO_GPU_CMD_SET_SCANOUT if req_desc.len >= 48 => {
+                let res_id = read_u32(ram, req_addr + 44);
+                self.scanout_resource = res_id;
+            }
+            VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D if req_desc.len >= 56 => {
+                let res_id = read_u32(ram, req_addr + 48);
+                if let Some(res) = self.resources.get_mut(&res_id) {
+                    // Copy linear backing pages into resource pixel buffer
+                    let mut dst_off = 0usize;
+                    for &(b_addr, b_len) in &res.backing {
+                        let src = b_addr as usize;
+                        let len = (b_len as usize).min(res.pixels.len().saturating_sub(dst_off));
+                        if src.saturating_add(len) <= ram.len() {
+                            res.pixels[dst_off..dst_off + len].copy_from_slice(&ram[src..src + len]);
+                            dst_off += len;
+                        }
+                    }
+                } else {
+                    resp_type = VIRTIO_GPU_RESP_ERR_UNSPEC;
+                }
+            }
+            VIRTIO_GPU_CMD_RESOURCE_FLUSH if req_desc.len >= 44 => {
+                let res_id = read_u32(ram, req_addr + 40);
+                if res_id == self.scanout_resource {
+                    if let Some(res) = self.resources.get(&res_id) {
+                        let mut out = Vec::with_capacity((res.width * res.height) as usize);
+                        for chunk in res.pixels.chunks_exact(4) {
+                            // Convert BGRA8 -> 0x00RRGGBB
+                            let px = ((chunk[2] as u32) << 16)
+                                | ((chunk[1] as u32) << 8)
+                                | (chunk[0] as u32);
+                            out.push(px);
+                        }
+                        if let Ok(mut guard) = self.frame_out.lock() {
+                            *guard = Some(SharedFrame {
+                                width: res.width,
+                                height: res.height,
+                                pixels: out,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {
+                resp_type = VIRTIO_GPU_RESP_ERR_UNSPEC;
+            }
+        }
+
+        if let Some(rd) = resp_desc {
+            if (rd.flags & VRING_DESC_F_WRITE) != 0
+                && rd.len >= 24
+                && (rd.addr as usize) + 24 <= ram.len()
+            {
+                let r = rd.addr as usize;
+                ram[r..r + 4].copy_from_slice(&resp_type.to_le_bytes());
+                return resp_len;
+            }
+        }
+        0
+    }
+}
+
+fn read_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+impl VirtioBackend for VirtioGpu {
+    fn device_id(&self) -> u32 {
+        VIRTIO_GPU_ID
+    }
+
+    fn features(&self) -> u64 {
+        1u64 << 32
+    }
+
+    fn config_read(&self, offset: u64, data: &mut [u8]) {
+        // virtio_gpu_config: events_read(4), events_clear(4), num_scanouts(4)=1, num_capsets(4)=0
+        let mut cfg = [0u8; 16];
+        cfg[8..12].copy_from_slice(&1u32.to_le_bytes());
+        for (i, b) in data.iter_mut().enumerate() {
+            let idx = offset as usize + i;
+            *b = if idx < cfg.len() { cfg[idx] } else { 0 };
+        }
+    }
+
+    fn num_queues(&self) -> usize {
+        2
+    }
+
+    fn queue_notify(&mut self, _queue_idx: usize, _queues: &mut [VirtQueue]) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtio_gpu_renders_scanout_frame() {
+        let shared = Arc::new(Mutex::new(None));
+        let mut gpu = VirtioGpu::new(4, 2, shared.clone());
+        let mut q = VirtQueue::new(16);
+        q.ready = true;
+        q.size = 16;
+        q.desc_addr = 0x1000;
+        q.avail_addr = 0x2000;
+        q.used_addr = 0x3000;
+
+        let mut ram = vec![0u8; 65536];
+        let fb_addr = 0x8000usize;
+        // 4x2 BGRA pixels: Red = (B=0, G=0, R=255, A=255)
+        for px in ram[fb_addr..fb_addr + 32].chunks_exact_mut(4) {
+            px.copy_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+        }
+
+        // Helper to run 1 command
+        let mut avail_idx = 0u16;
+        let mut send = |cmd: &[u8]| {
+            let req = 0x4000usize;
+            let resp = 0x5000usize;
+            ram[req..req + cmd.len()].copy_from_slice(cmd);
+            write_desc(&mut ram, 0x1000, 0, req as u64, cmd.len() as u32, VRING_DESC_F_NEXT, 1);
+            write_desc(&mut ram, 0x1000, 1, resp as u64, 48, VRING_DESC_F_WRITE, 0);
+            let slot = (avail_idx as usize) % 16;
+            ram[0x2004 + slot * 2..0x2004 + slot * 2 + 2].copy_from_slice(&0u16.to_le_bytes());
+            avail_idx += 1;
+            ram[0x2002..0x2004].copy_from_slice(&avail_idx.to_le_bytes());
+            gpu.process_control_queue(&mut q, &mut ram);
+            read_u32(&ram, resp)
+        };
+
+        // 1. RESOURCE_CREATE_2D (id=1, 4x2)
+        let mut c1 = vec![0u8; 40];
+        c1[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_CREATE_2D.to_le_bytes());
+        c1[24..28].copy_from_slice(&1u32.to_le_bytes());
+        c1[32..36].copy_from_slice(&4u32.to_le_bytes());
+        c1[36..40].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(send(&c1), VIRTIO_GPU_RESP_OK_NODATA);
+
+        // 2. ATTACH_BACKING
+        let mut c2 = vec![0u8; 48];
+        c2[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING.to_le_bytes());
+        c2[24..28].copy_from_slice(&1u32.to_le_bytes());
+        c2[28..32].copy_from_slice(&1u32.to_le_bytes());
+        c2[32..40].copy_from_slice(&(fb_addr as u64).to_le_bytes());
+        c2[40..44].copy_from_slice(&32u32.to_le_bytes());
+        assert_eq!(send(&c2), VIRTIO_GPU_RESP_OK_NODATA);
+
+        // 3. SET_SCANOUT (res_id=1)
+        let mut c3 = vec![0u8; 48];
+        c3[0..4].copy_from_slice(&VIRTIO_GPU_CMD_SET_SCANOUT.to_le_bytes());
+        c3[44..48].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(send(&c3), VIRTIO_GPU_RESP_OK_NODATA);
+
+        // 4. TRANSFER_TO_HOST_2D
+        let mut c4 = vec![0u8; 56];
+        c4[0..4].copy_from_slice(&VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D.to_le_bytes());
+        c4[48..52].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(send(&c4), VIRTIO_GPU_RESP_OK_NODATA);
+
+        // 5. RESOURCE_FLUSH
+        let mut c5 = vec![0u8; 44];
+        c5[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_FLUSH.to_le_bytes());
+        c5[40..44].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(send(&c5), VIRTIO_GPU_RESP_OK_NODATA);
+
+        let frame = shared.lock().unwrap().clone().unwrap();
+        assert_eq!(frame.width, 4);
+        assert_eq!(frame.height, 2);
+        assert_eq!(frame.pixels, vec![0x00FF_0000; 8]);
+    }
+
+    fn write_desc(ram: &mut [u8], base: usize, idx: usize, addr: u64, len: u32, flags: u16, next: u16) {
+        let off = base + idx * 16;
+        ram[off..off + 8].copy_from_slice(&addr.to_le_bytes());
+        ram[off + 8..off + 12].copy_from_slice(&len.to_le_bytes());
+        ram[off + 12..off + 14].copy_from_slice(&flags.to_le_bytes());
+        ram[off + 14..off + 16].copy_from_slice(&next.to_le_bytes());
+    }
+}
