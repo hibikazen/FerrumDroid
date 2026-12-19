@@ -254,14 +254,13 @@ impl VirtioBackend for VirtioGpu {
     }
 
     fn features(&self) -> u64 {
-        (1u64 << 32) | VIRTIO_GPU_F_VIRGL
+        1u64 << 32 // VIRTIO_F_VERSION_1 (2D scanout)
     }
 
     fn config_read(&self, offset: u64, data: &mut [u8]) {
-        // virtio_gpu_config: events_read(4), events_clear(4), num_scanouts(4)=1, num_capsets(4)=1
+        // virtio_gpu_config: events_read(4), events_clear(4), num_scanouts(4)=1, num_capsets(4)=0
         let mut cfg = [0u8; 16];
         cfg[8..12].copy_from_slice(&1u32.to_le_bytes());
-        cfg[12..16].copy_from_slice(&1u32.to_le_bytes());
         for (i, b) in data.iter_mut().enumerate() {
             let idx = offset as usize + i;
             *b = if idx < cfg.len() { cfg[idx] } else { 0 };

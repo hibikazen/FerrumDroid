@@ -1,6 +1,10 @@
 use std::time::Instant;
 
-/// Minimal x86 PIT (0x40..0x43) + CMOS RTC (0x70..0x71) emulation for Linux early boot.
+use crate::acpi::PM_TMR_PORT;
+
+const PM_TMR_FREQ_HZ: u128 = 3_579_545;
+
+/// Minimal x86 PIT (0x40..0x43) + CMOS RTC (0x70..0x71) + ACPI PM Timer (0x608) emulation.
 pub struct PitRtc {
     start: Instant,
     cmos_index: u8,
@@ -23,7 +27,15 @@ impl Default for PitRtc {
 
 impl PitRtc {
     pub fn is_port(port: u16) -> bool {
-        (0x40..=0x43).contains(&port) || port == 0x61 || (0x70..=0x71).contains(&port)
+        (0x40..=0x43).contains(&port)
+            || port == 0x61
+            || (0x70..=0x71).contains(&port)
+            || port == PM_TMR_PORT
+    }
+
+    pub fn read_pm_timer(&self) -> u32 {
+        let nanos = self.start.elapsed().as_nanos();
+        ((nanos * PM_TMR_FREQ_HZ) / 1_000_000_000) as u32
     }
 
     pub fn read_port(&mut self, port: u16) -> u8 {

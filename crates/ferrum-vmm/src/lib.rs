@@ -45,7 +45,9 @@ pub fn run_vcpu_loop_with_mmio<W: Write>(
             WHvRunVpExitReasonX64IoPortAccess => {
                 let io = unsafe { exit.Anonymous.IoPortAccess };
                 let port = io.PortNumber;
-                let is_write = unsafe { (io.AccessInfo.AsUINT32 & 1) != 0 };
+                let access_u32 = unsafe { io.AccessInfo.AsUINT32 };
+                let is_write = (access_u32 & 1) != 0;
+                let access_size = ((access_u32 >> 1) & 0x07) as u32;
                 let next_rip = exit.VpContext.Rip + insn_len_from_ctx(&exit.VpContext);
 
                 if is_write {
@@ -58,7 +60,9 @@ pub fn run_vcpu_loop_with_mmio<W: Write>(
                     rip.Reg64 = next_rip;
                     vcpu.set_registers(&[WHvX64RegisterRip], &[rip])?;
                 } else {
-                    let val = if SerialConsole::<W>::is_com1_port(port) {
+                    let val: u64 = if port == crate::acpi::PM_TMR_PORT {
+                        pit_rtc.read_pm_timer() as u64
+                    } else if SerialConsole::<W>::is_com1_port(port) {
                         serial.read_port(port) as u64
                     } else if PitRtc::is_port(port) {
                         pit_rtc.read_port(port) as u64
@@ -69,7 +73,11 @@ pub fn run_vcpu_loop_with_mmio<W: Write>(
                         0xFF
                     };
                     let mut rax: WHV_REGISTER_VALUE = unsafe { zeroed() };
-                    rax.Reg64 = (io.Rax & !0xFF) | (val & 0xFF);
+                    rax.Reg64 = match access_size {
+                        1 => (io.Rax & !0xFF) | (val & 0xFF),
+                        2 => (io.Rax & !0xFFFF) | (val & 0xFFFF),
+                        _ => val & 0xFFFF_FFFF, // 32-bit IN zero-extends to 64-bit RAX
+                    };
                     let mut rip: WHV_REGISTER_VALUE = unsafe { zeroed() };
                     rip.Reg64 = next_rip;
                     vcpu.set_registers(&[WHvX64RegisterRax, WHvX64RegisterRip], &[rax, rip])?;

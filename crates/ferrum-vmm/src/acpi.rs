@@ -4,9 +4,11 @@ pub const RSDP_ADDR: u64 = 0x000E_0000;
 pub const XSDT_ADDR: u64 = 0x000E_1000;
 pub const MADT_ADDR: u64 = 0x000E_2000;
 pub const FADT_ADDR: u64 = 0x000E_3000;
+pub const DSDT_ADDR: u64 = 0x000E_4000;
 
 pub const LAPIC_ADDR: u32 = 0xFEE0_0000;
 pub const IOAPIC_ADDR: u32 = 0xFEC0_0000;
+pub const PM_TMR_PORT: u16 = 0x608;
 
 fn acpi_checksum(data: &[u8]) -> u8 {
     let sum: u8 = data.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
@@ -27,8 +29,8 @@ fn write_sdt_header(buf: &mut [u8], sig: &[u8; 4], len: u32, rev: u8) {
 /// Writes minimal ACPI 2.0 tables (RSDP, XSDT, MADT, FADT) into guest RAM.
 pub fn setup_acpi_tables(mem: &mut GuestMemory, num_cpus: u8) -> Result<u64, WhpxError> {
     // 1. MADT (APIC)
-    // Header (36) + LAPIC_ADDR (4) + Flags (4) + N * LocalApic (8) + IoApic (12)
-    let madt_len = 44 + (num_cpus as usize) * 8 + 12;
+    // Header (36) + LAPIC_ADDR (4) + Flags (4) + N * LocalApic (8) + IoApic (12) + ISO IRQ0->GSI2 (10)
+    let madt_len = 44 + (num_cpus as usize) * 8 + 12 + 10;
     let mut madt = vec![0u8; madt_len];
     write_sdt_header(&mut madt, b"APIC", madt_len as u32, 3);
     madt[36..40].copy_from_slice(&LAPIC_ADDR.to_le_bytes());
@@ -49,15 +51,40 @@ pub fn setup_acpi_tables(mem: &mut GuestMemory, num_cpus: u8) -> Result<u64, Whp
     madt[off + 2] = 0; // IOAPIC ID
     madt[off + 4..off + 8].copy_from_slice(&IOAPIC_ADDR.to_le_bytes());
     madt[off + 8..off + 12].copy_from_slice(&0u32.to_le_bytes()); // GSI base 0
+    off += 12;
+
+    // Type 2: Interrupt Source Override (IRQ 0 -> GSI 2)
+    madt[off] = 2;
+    madt[off + 1] = 10;
+    madt[off + 2] = 0; // Bus (ISA)
+    madt[off + 3] = 0; // Source IRQ 0
+    madt[off + 4..off + 8].copy_from_slice(&2u32.to_le_bytes()); // Global System Interrupt 2
+    madt[off + 8..off + 10].copy_from_slice(&0u16.to_le_bytes());
     madt[9] = acpi_checksum(&madt);
     mem.write_bytes(MADT_ADDR as usize, &madt)?;
 
-    // 2. FADT (FACP) - 244 bytes (ACPI 2.0+)
+    // 2. DSDT (36-byte empty AML table)
+    let mut dsdt = vec![0u8; 36];
+    write_sdt_header(&mut dsdt, b"DSDT", 36, 2);
+    dsdt[9] = acpi_checksum(&dsdt);
+    mem.write_bytes(DSDT_ADDR as usize, &dsdt)?;
+
+    // 3. FADT (FACP) - 244 bytes (ACPI 2.0+)
     let mut fadt = vec![0u8; 244];
     write_sdt_header(&mut fadt, b"FACP", 244, 4);
-    // Hardware-reduced ACPI flag (bit 20) + PWR_BUTTON (bit 4)
-    let flags: u32 = (1 << 20) | (1 << 4);
+    fadt[40..44].copy_from_slice(&(DSDT_ADDR as u32).to_le_bytes()); // Dsdt
+    // PM_TMR_BLK (offset 76) & PM_TMR_LEN (offset 91) = 4 bytes
+    fadt[76..80].copy_from_slice(&(PM_TMR_PORT as u32).to_le_bytes());
+    fadt[91] = 4;
+    // Hardware-reduced ACPI flag (bit 20) + TMR_VAL_EXT (bit 8, 32-bit PM timer) + PWR_BUTTON (bit 4)
+    let flags: u32 = (1 << 20) | (1 << 8) | (1 << 4);
     fadt[112..116].copy_from_slice(&flags.to_le_bytes());
+    fadt[140..148].copy_from_slice(&DSDT_ADDR.to_le_bytes()); // X_Dsdt
+    // X_PM_TMR_BLK (offset 208, 12-byte Generic Address Structure: System I/O, 32-bit)
+    fadt[208] = 1; // AddressSpaceID = SystemIO
+    fadt[209] = 32; // BitWidth
+    fadt[211] = 3; // AccessSize = DWord
+    fadt[212..220].copy_from_slice(&(PM_TMR_PORT as u64).to_le_bytes());
     fadt[9] = acpi_checksum(&fadt);
     mem.write_bytes(FADT_ADDR as usize, &fadt)?;
 
