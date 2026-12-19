@@ -7,6 +7,7 @@ pub mod machine;
 pub mod mmio;
 pub mod mmio_decode;
 pub mod net_stack;
+pub mod pic;
 pub mod pit_rtc;
 pub mod serial;
 pub mod virtio;
@@ -18,6 +19,7 @@ use anyhow::Result;
 use ferrum_whpx::{sys::*, GuestMemory, Partition, Vcpu};
 
 use crate::mmio::MmioBus;
+use crate::pic::Pic8259;
 use crate::pit_rtc::PitRtc;
 use crate::serial::SerialConsole;
 
@@ -37,6 +39,7 @@ pub fn run_vcpu_loop_with_mmio<W: Write>(
     mmio_bus: &mut MmioBus,
 ) -> Result<WHV_RUN_VP_EXIT_REASON> {
     let mut pit_rtc = PitRtc::default();
+    let mut pic = Pic8259::default();
     loop {
         let exit = vcpu.run()?;
         #[allow(non_upper_case_globals)]
@@ -55,6 +58,8 @@ pub fn run_vcpu_loop_with_mmio<W: Write>(
                         serial.write_port(port, io.Rax as u8);
                     } else if PitRtc::is_port(port) {
                         pit_rtc.write_port(port, io.Rax as u8);
+                    } else if Pic8259::is_port(port) {
+                        pic.write_port(port, io.Rax as u8);
                     }
                     let mut rip: WHV_REGISTER_VALUE = unsafe { zeroed() };
                     rip.Reg64 = next_rip;
@@ -66,6 +71,8 @@ pub fn run_vcpu_loop_with_mmio<W: Write>(
                         serial.read_port(port) as u64
                     } else if PitRtc::is_port(port) {
                         pit_rtc.read_port(port) as u64
+                    } else if Pic8259::is_port(port) {
+                        pic.read_port(port) as u64
                     } else if (0xCF8..=0xCFF).contains(&port) {
                         // PCI config space: no PCI bus present yet
                         0xFFFF_FFFF

@@ -76,8 +76,8 @@ pub fn setup_acpi_tables(mem: &mut GuestMemory, num_cpus: u8) -> Result<u64, Whp
     // PM_TMR_BLK (offset 76) & PM_TMR_LEN (offset 91) = 4 bytes
     fadt[76..80].copy_from_slice(&(PM_TMR_PORT as u32).to_le_bytes());
     fadt[91] = 4;
-    // Hardware-reduced ACPI flag (bit 20) + TMR_VAL_EXT (bit 8, 32-bit PM timer) + PWR_BUTTON (bit 4)
-    let flags: u32 = (1 << 20) | (1 << 8) | (1 << 4);
+    // TMR_VAL_EXT (bit 8, 32-bit PM timer) + PWR_BUTTON (bit 4)
+    let flags: u32 = (1 << 8) | (1 << 4);
     fadt[112..116].copy_from_slice(&flags.to_le_bytes());
     fadt[140..148].copy_from_slice(&DSDT_ADDR.to_le_bytes()); // X_Dsdt
     // X_PM_TMR_BLK (offset 208, 12-byte Generic Address Structure: System I/O, 32-bit)

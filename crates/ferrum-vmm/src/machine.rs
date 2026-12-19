@@ -49,12 +49,12 @@ impl MachineConfig {
         ));
         if self.disk.is_some() {
             parts.push(format!(
-                "virtio_mmio.device=4K@0x{:x}:7",
+                "virtio_mmio.device=4K@0x{:x}:10",
                 VIRTIO_MMIO_BASE + VIRTIO_BLK_SLOT * VIRTIO_MMIO_STRIDE
             ));
         }
         parts.push(format!(
-            "virtio_mmio.device=4K@0x{:x}:8",
+            "virtio_mmio.device=4K@0x{:x}:11",
             VIRTIO_MMIO_BASE + VIRTIO_NET_SLOT * VIRTIO_MMIO_STRIDE
         ));
         parts.join(" ")
@@ -101,10 +101,19 @@ pub fn build_machine(
         Box::new(IoApic::new(ioapic_state.clone())),
     );
 
+    let make_irq = |gsi: usize| -> Box<dyn Fn() + Send> {
+        let p = partition.clone();
+        let ioapic = ioapic_state.clone();
+        Box::new(move || {
+            if let Some(vec) = ioapic.lock().ok().and_then(|st| st.vector_for_gsi(gsi)) {
+                let _ = p.request_interrupt(vec);
+            }
+        })
+    };
+
     let gpu = VirtioGpu::new(cfg.width, cfg.height, frame_out);
     let mut gpu_mmio = VirtioMmio::new(gpu);
-    let p_gpu = partition.clone();
-    gpu_mmio.attach_ram_and_irq(ram_view, Box::new(move || { let _ = p_gpu.request_interrupt(0x25); }));
+    gpu_mmio.attach_ram_and_irq(ram_view, make_irq(5));
     mmio_bus.register(
         VIRTIO_MMIO_BASE + VIRTIO_GPU_SLOT * VIRTIO_MMIO_STRIDE,
         VIRTIO_MMIO_STRIDE,
@@ -116,8 +125,7 @@ pub fn build_machine(
         None => VirtioInput::new(),
     };
     let mut input_mmio = VirtioMmio::new(input);
-    let p_in = partition.clone();
-    input_mmio.attach_ram_and_irq(ram_view, Box::new(move || { let _ = p_in.request_interrupt(0x26); }));
+    input_mmio.attach_ram_and_irq(ram_view, make_irq(6));
     mmio_bus.register(
         VIRTIO_MMIO_BASE + VIRTIO_INPUT_SLOT * VIRTIO_MMIO_STRIDE,
         VIRTIO_MMIO_STRIDE,
@@ -132,8 +140,7 @@ pub fn build_machine(
             .with_context(|| format!("Failed to open disk image {:?}", disk_path))?;
         let blk = VirtioBlk::new(file)?;
         let mut blk_mmio = VirtioMmio::new(blk);
-        let p_blk = partition.clone();
-        blk_mmio.attach_ram_and_irq(ram_view, Box::new(move || { let _ = p_blk.request_interrupt(0x27); }));
+        blk_mmio.attach_ram_and_irq(ram_view, make_irq(10));
         mmio_bus.register(
             VIRTIO_MMIO_BASE + VIRTIO_BLK_SLOT * VIRTIO_MMIO_STRIDE,
             VIRTIO_MMIO_STRIDE,
@@ -143,8 +150,7 @@ pub fn build_machine(
 
     let net = VirtioNet::default();
     let mut net_mmio = VirtioMmio::new(net);
-    let p_net = partition.clone();
-    net_mmio.attach_ram_and_irq(ram_view, Box::new(move || { let _ = p_net.request_interrupt(0x28); }));
+    net_mmio.attach_ram_and_irq(ram_view, make_irq(11));
     mmio_bus.register(
         VIRTIO_MMIO_BASE + VIRTIO_NET_SLOT * VIRTIO_MMIO_STRIDE,
         VIRTIO_MMIO_STRIDE,
@@ -179,7 +185,7 @@ mod tests {
         assert!(cmd.contains("console=ttyS0"));
         assert!(cmd.contains("virtio_mmio.device=4K@0xd0000000:5"));
         assert!(cmd.contains("virtio_mmio.device=4K@0xd0001000:6"));
-        assert!(cmd.contains("virtio_mmio.device=4K@0xd0002000:7"));
-        assert!(cmd.contains("virtio_mmio.device=4K@0xd0003000:8"));
+        assert!(cmd.contains("virtio_mmio.device=4K@0xd0002000:10"));
+        assert!(cmd.contains("virtio_mmio.device=4K@0xd0003000:11"));
     }
 }

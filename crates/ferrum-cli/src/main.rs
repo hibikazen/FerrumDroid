@@ -84,7 +84,7 @@ fn spawn_timer_thread(
 ) {
     std::thread::spawn(move || {
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(1));
             let vec = ioapic
                 .lock()
                 .ok()
