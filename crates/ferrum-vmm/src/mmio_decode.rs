@@ -71,7 +71,11 @@ pub fn handle_mmio_exit(vcpu: &Vcpu<'_>, exit: &WHV_RUN_VP_EXIT_CONTEXT, bus: &m
         2 => 4,
         _ => 0,
     };
-    let imm_len = if opcode == 0xC7 { 4 } else { 0 };
+    let imm_len = match opcode {
+        0xC6 => 1,
+        0xC7 => 4,
+        _ => 0,
+    };
     let decoded_len = (idx + 2 + sib_len + disp_len + imm_len) as u64;
     let next_rip = exit.VpContext.Rip + decoded_len;
 
@@ -127,6 +131,12 @@ pub fn handle_mmio_exit(vcpu: &Vcpu<'_>, exit: &WHV_RUN_VP_EXIT_CONTEXT, bus: &m
                 // 32-bit MOV zero-extends to 64-bit register
                 write_gpr_and_rip(vcpu, reg, u32::from_le_bytes(buf) as u64, next_rip)?;
             }
+        }
+        // MOV r/m8, imm8
+        0xC6 if insn.len() >= decoded_len as usize => {
+            let imm_off = (decoded_len as usize) - 1;
+            bus.write(gpa, &insn[imm_off..imm_off + 1]);
+            set_rip(vcpu, next_rip)?;
         }
         // MOV r/m32, imm32 (imm32 follows ModR/M + optional SIB/disp)
         0xC7 if insn.len() >= decoded_len as usize => {

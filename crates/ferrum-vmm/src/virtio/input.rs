@@ -163,9 +163,16 @@ impl VirtioBackend for VirtioInput {
                 cfg[8 + byte_idx] |= 1 << bit;
             }
             (0x11, 0x03) => {
-                // EV_ABS bitmap (ABS_MT_SLOT, POSITION_X, POSITION_Y, TRACKING_ID)
+                // EV_ABS bitmap (ABS_X, ABS_Y, ABS_MT_SLOT, POSITION_X, POSITION_Y, TRACKING_ID)
                 cfg[2] = 16;
-                for &code in &[ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID] {
+                for &code in &[
+                    0u16, // ABS_X
+                    1u16, // ABS_Y
+                    ABS_MT_SLOT,
+                    ABS_MT_POSITION_X,
+                    ABS_MT_POSITION_Y,
+                    ABS_MT_TRACKING_ID,
+                ] {
                     let byte_idx = (code as usize) / 8;
                     let bit = (code as usize) % 8;
                     cfg[8 + byte_idx] |= 1 << bit;

@@ -37,11 +37,22 @@ fn print_usage() {
 }
 
 fn default_images_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("images")))
-        .filter(|d| d.exists())
-        .unwrap_or_else(|| PathBuf::from("images"))
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join("images");
+            if direct.exists() {
+                return direct;
+            }
+            // When running from target/release/ferrumdroid.exe, check workspace root ../../images
+            if let Some(root) = dir.parent().and_then(|p| p.parent()) {
+                let ws_images = root.join("images");
+                if ws_images.exists() {
+                    return ws_images;
+                }
+            }
+        }
+    }
+    PathBuf::from("images")
 }
 
 fn run_images() -> Result<()> {
