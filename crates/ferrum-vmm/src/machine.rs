@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use ferrum_whpx::{GuestMemory, Partition};
 
 use crate::acpi::setup_acpi_tables;
+use crate::ioapic::{IoApic, IoApicState, IOAPIC_BASE, IOAPIC_SIZE};
 use crate::linux::{load_bzimage, setup_long_mode_tables};
 use crate::mmio::MmioBus;
 use crate::virtio::blk::VirtioBlk;
@@ -64,6 +65,7 @@ pub struct BuiltMachine {
     pub partition: Arc<Partition>,
     pub mem: GuestMemory,
     pub mmio_bus: MmioBus,
+    pub ioapic: Arc<Mutex<IoApicState>>,
     pub entry_rip: u64,
 }
 
@@ -91,6 +93,13 @@ pub fn build_machine(
 
     let ram_view = unsafe { GuestRamView::from_raw_parts(mem.as_mut_slice().as_mut_ptr(), mem.size()) };
     let mut mmio_bus = MmioBus::new();
+
+    let ioapic_state = Arc::new(Mutex::new(IoApicState::default()));
+    mmio_bus.register(
+        IOAPIC_BASE,
+        IOAPIC_SIZE,
+        Box::new(IoApic::new(ioapic_state.clone())),
+    );
 
     let gpu = VirtioGpu::new(cfg.width, cfg.height, frame_out);
     let mut gpu_mmio = VirtioMmio::new(gpu);
@@ -146,6 +155,7 @@ pub fn build_machine(
         partition,
         mem,
         mmio_bus,
+        ioapic: ioapic_state,
         entry_rip,
     })
 }

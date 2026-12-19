@@ -77,10 +77,31 @@ fn run_ui() -> Result<()> {
     })
 }
 
+fn spawn_timer_thread(
+    partition: Arc<ferrum_whpx::Partition>,
+    ioapic: Arc<Mutex<ferrum_vmm::ioapic::IoApicState>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let vec = ioapic
+                .lock()
+                .ok()
+                .and_then(|st| st.vector_for_gsi(2).or_else(|| st.vector_for_gsi(0)));
+            if let Some(v) = vec {
+                let _ = partition.request_interrupt(v);
+            }
+        }
+    });
+}
+
 fn launch_gui_vm(cfg: MachineConfig) -> Result<()> {
     let frame_out: Arc<Mutex<Option<SharedFrame>>> = Arc::new(Mutex::new(None));
     let touch_out = Arc::new(Mutex::new(VecDeque::new()));
     let mut machine = build_machine(&cfg, frame_out.clone(), Some(touch_out.clone()))?;
+    let stop_timer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    spawn_timer_thread(machine.partition.clone(), machine.ioapic.clone(), stop_timer.clone());
 
     std::thread::spawn(move || {
         let vcpu = match machine.partition.create_vcpu(0) {
@@ -223,10 +244,13 @@ fn run_vm(args: &[String]) -> Result<()> {
             ..EmulatorConfig::default()
         })?;
     } else {
+        let stop_timer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        spawn_timer_thread(machine.partition.clone(), machine.ioapic.clone(), stop_timer.clone());
         let vcpu = machine.partition.create_vcpu(0)?;
         setup_64bit_vcpu(&vcpu, machine.entry_rip, BOOT_PARAMS_ADDR, 0x80000)?;
         let mut serial = SerialConsole::new(std::io::stdout());
         let reason = run_vcpu_loop_with_mmio(&vcpu, &mut serial, &mut machine.mmio_bus)?;
+        stop_timer.store(true, std::sync::atomic::Ordering::Relaxed);
         println!("\nVM exited with reason: {reason}");
     }
 

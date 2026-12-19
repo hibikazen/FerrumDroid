@@ -1,6 +1,7 @@
 pub mod acpi;
 pub mod adb_bridge;
 pub mod images;
+pub mod ioapic;
 pub mod linux;
 pub mod machine;
 pub mod mmio;
