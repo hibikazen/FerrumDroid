@@ -183,14 +183,25 @@ unsafe fn load_sym<T>(module: *mut c_void, name: &[u8]) -> Result<T> {
 mod tests {
     use super::*;
 
+    unsafe extern "C" fn dummy_write_fence(_cookie: *mut c_void, _fence: u32) {}
+
     #[test]
     fn virglrenderer_dll_loads_and_resolves_symbols() {
         let libs = Path::new(r"C:\Nothing\FerrumDroid\libs");
         if !libs.join("libvirglrenderer-1.dll").exists() {
             return;
         }
-        let virgl = VirglRenderer::load_from_dir(libs)
+        let mut virgl = VirglRenderer::load_from_dir(libs)
             .expect("Failed to load libvirglrenderer-1.dll");
+        let mut cbs = VirglRendererCallbacks {
+            version: 1,
+            write_fence: Some(dummy_write_fence),
+            create_gl_context: None,
+            destroy_gl_context: None,
+            make_current: None,
+            get_drm_fd: None,
+        };
+        let _rc = virgl.init(0, &mut cbs);
         let (ver, size) = virgl.get_cap_set(1);
         let _ = (ver, size);
     }

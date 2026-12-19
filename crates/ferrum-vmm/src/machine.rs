@@ -10,6 +10,7 @@ use crate::acpi::setup_acpi_tables;
 use crate::ioapic::{IoApic, IoApicState, IOAPIC_BASE, IOAPIC_SIZE};
 use crate::linux::{load_bzimage, setup_long_mode_tables};
 use crate::mmio::MmioBus;
+use crate::virgl_ffi::{VirglRenderer, VirglRendererCallbacks};
 use crate::virtio::blk::VirtioBlk;
 use crate::virtio::gpu::{SharedFrame, VirtioGpu};
 use crate::virtio::input::{GuestTouchEvent, VirtioInput};
@@ -111,7 +112,21 @@ pub fn build_machine(
         })
     };
 
-    let gpu = VirtioGpu::new(cfg.width, cfg.height, frame_out);
+    let mut gpu = VirtioGpu::new(cfg.width, cfg.height, frame_out);
+    if let Ok(mut virgl) = VirglRenderer::load_from_dir(std::path::Path::new("libs")) {
+        unsafe extern "C" fn noop_fence(_cookie: *mut std::ffi::c_void, _fence: u32) {}
+        let mut cbs = VirglRendererCallbacks {
+            version: 1,
+            write_fence: Some(noop_fence),
+            create_gl_context: None,
+            destroy_gl_context: None,
+            make_current: None,
+            get_drm_fd: None,
+        };
+        if virgl.init(0, &mut cbs) == 0 {
+            gpu.attach_virgl(virgl);
+        }
+    }
     let mut gpu_mmio = VirtioMmio::new(gpu);
     gpu_mmio.attach_ram_and_irq(ram_view, make_irq(5));
     mmio_bus.register(
