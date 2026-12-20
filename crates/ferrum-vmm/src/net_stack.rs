@@ -93,7 +93,8 @@ impl UserNetStack {
             }
             TcpState::SynSent => {}
             TcpState::Established => {
-                let data = std::mem::take(&mut self.pending_to_guest);
+                let n = self.pending_to_guest.len().min(32 * 1024);
+                let data: Vec<u8> = self.pending_to_guest.drain(..n).collect();
                 for chunk in data.chunks(1400) {
                     out.push(self.build_tcp_frame(0x18, chunk)); // PSH | ACK
                     self.host_seq = self.host_seq.wrapping_add(chunk.len() as u32);

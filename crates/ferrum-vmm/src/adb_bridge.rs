@@ -32,11 +32,13 @@ impl AdbBridge {
 
         thread::spawn(move || {
             let mut active: Option<TcpStream> = None;
-            let mut tmp = [0u8; 4096];
+            let mut tmp = vec![0u8; 65536];
             while r_flag.load(Ordering::Relaxed) {
+                let mut did_work = false;
                 if active.is_none() {
                     if let Ok((stream, _)) = listener.accept() {
                         let _ = stream.set_nonblocking(true);
+                        let _ = stream.set_nodelay(true);
                         if let Ok(mut g) = rx_buf.lock() {
                             g.clear();
                         }
@@ -45,23 +47,38 @@ impl AdbBridge {
                         }
                         sess.fetch_add(1, Ordering::Relaxed);
                         active = Some(stream);
+                        did_work = true;
                     }
                 }
                 if let Some(stream) = active.as_mut() {
-                    match stream.read(&mut tmp) {
-                        Ok(0) => active = None,
-                        Ok(n) => {
-                            if let Ok(mut g) = rx_buf.lock() {
-                                g.extend_from_slice(&tmp[..n]);
+                    loop {
+                        let queued = rx_buf.lock().map(|g| g.len()).unwrap_or(0);
+                        if queued >= 256 * 1024 {
+                            break;
+                        }
+                        match stream.read(&mut tmp) {
+                            Ok(0) => {
+                                active = None;
+                                break;
+                            }
+                            Ok(n) => {
+                                did_work = true;
+                                if let Ok(mut g) = rx_buf.lock() {
+                                    g.extend_from_slice(&tmp[..n]);
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                active = None;
+                                break;
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(_) => active = None,
                     }
                 }
                 if let Some(stream) = active.as_mut() {
                     if let Ok(mut g) = tx_buf.lock() {
                         if !g.is_empty() {
+                            did_work = true;
                             if stream.write_all(&g).is_ok() {
                                 g.clear();
                             } else {
@@ -70,7 +87,7 @@ impl AdbBridge {
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(if did_work { 1 } else { 10 }));
             }
         });
 
