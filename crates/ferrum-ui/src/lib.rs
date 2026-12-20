@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ferrum_vmm::virtio::gpu::SharedFrame;
@@ -11,7 +12,7 @@ use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::Key;
 use winit::window::{Window, WindowId};
 
@@ -46,6 +47,7 @@ struct App {
     mapper: KeyMapper,
     last_touch: Option<(f32, f32)>,
     mouse_down: bool,
+    last_frame: Option<SharedFrame>,
 }
 
 impl App {
@@ -57,6 +59,7 @@ impl App {
             mapper: KeyMapper::default(),
             last_touch: None,
             mouse_down: false,
+            last_frame: None,
         }
     }
 
@@ -95,17 +98,22 @@ impl App {
         let w = size.width as usize;
         let h = size.height as usize;
 
-        // If a guest VirtIO-GPU frame is available, blit & scale it directly to the window!
-        let guest_frame = self
+        // If a new guest VirtIO-GPU frame arrived, take ownership and cache it
+        if let Some(new_frame) = self
             .config
             .frame_in
             .as_ref()
-            .and_then(|f| f.lock().ok().and_then(|g| g.clone()));
+            .and_then(|f| f.lock().ok().and_then(|mut g| g.take()))
+        {
+            self.last_frame = Some(new_frame);
+        }
 
-        if let Some(frame) = guest_frame {
+        if let Some(frame) = &self.last_frame {
             let fw = frame.width as usize;
             let fh = frame.height as usize;
-            if fw > 0 && fh > 0 && frame.pixels.len() >= fw * fh {
+            if fw == w && fh == h && frame.pixels.len() >= w * h {
+                buffer[..w * h].copy_from_slice(&frame.pixels[..w * h]);
+            } else if fw > 0 && fh > 0 && frame.pixels.len() >= fw * fh {
                 for y in 0..h {
                     let sy = (y * fh) / h;
                     let dst_row = y * w;
@@ -282,8 +290,11 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.config.frame_in.is_some() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(8),
+            ));
             if let Some(w) = &self.window {
                 w.request_redraw();
             }

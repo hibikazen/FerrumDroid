@@ -557,7 +557,7 @@ impl VirtioBackend for VirtioGpu {
 
     fn poll(&mut self, _queues: &mut [VirtQueue], ram: &mut [u8]) -> bool {
         if self.scanout_resource == 0
-            || self.last_scanout_poll.elapsed() < Duration::from_millis(33)
+            || self.last_scanout_poll.elapsed() < Duration::from_millis(8)
         {
             return false;
         }
