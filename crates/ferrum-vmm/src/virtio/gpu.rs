@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::{VirtQueue, VirtioBackend, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 use crate::virgl_ffi::{VirglBox, VirglIovec, VirglRenderer, VirglRendererResourceCreateArgs};
@@ -60,6 +61,7 @@ pub struct VirtioGpu {
     scanout_resource: u32,
     frame_out: Arc<Mutex<Option<SharedFrame>>>,
     virgl: Option<VirglRenderer>,
+    last_scanout_poll: Instant,
 }
 
 impl VirtioGpu {
@@ -72,6 +74,7 @@ impl VirtioGpu {
             scanout_resource: 0,
             frame_out,
             virgl: None,
+            last_scanout_poll: Instant::now(),
         }
     }
 
@@ -547,6 +550,38 @@ impl VirtioBackend for VirtioGpu {
         if queue_idx == 0 {
             if let Some(q) = queues.get_mut(0) {
                 return self.process_control_queue(q, ram) > 0;
+            }
+        }
+        false
+    }
+
+    fn poll(&mut self, _queues: &mut [VirtQueue], ram: &mut [u8]) -> bool {
+        if self.scanout_resource == 0
+            || self.last_scanout_poll.elapsed() < Duration::from_millis(33)
+        {
+            return false;
+        }
+        self.last_scanout_poll = Instant::now();
+        let res_id = self.scanout_resource;
+        if let Some(res) = self.resources.get_mut(&res_id) {
+            if res.backing.is_empty() || res.pixels.is_empty() {
+                return false;
+            }
+            let mut dst_off = 0usize;
+            for &(b_addr, b_len) in &res.backing {
+                let src = b_addr as usize;
+                let len = (b_len as usize).min(res.pixels.len().saturating_sub(dst_off));
+                if src.saturating_add(len) <= ram.len() {
+                    res.pixels[dst_off..dst_off + len].copy_from_slice(&ram[src..src + len]);
+                    dst_off += len;
+                }
+            }
+            let w = res.width;
+            let h = res.height;
+            let pixels = std::mem::take(&mut res.pixels);
+            self.publish_bgra_frame(w, h, &pixels);
+            if let Some(res) = self.resources.get_mut(&res_id) {
+                res.pixels = pixels;
             }
         }
         false
